@@ -1,0 +1,42 @@
+-- 모아이투표 독립 PostgreSQL 이관 baseline - 03_indexes
+-- 2026-11-10 운영 DB pg_catalog 읽기 전용 구조 추출. 운영 자료/비밀값 없음.
+-- 반드시 신규 빈 독립 DB와 격리 시험에서만 적용. 기존 공유 Supabase에 실행 금지.
+CREATE INDEX admin_notifications_due ON app_open_vote.admin_notifications USING btree (next_attempt_at) WHERE (state = ANY (ARRAY['pending'::text, 'failed'::text, 'sending'::text]));
+CREATE INDEX admin_notifications_recent ON app_open_vote.admin_notifications USING btree (created_at DESC);
+CREATE INDEX elections_home_closed ON app_open_vote.elections USING btree (COALESCE(closed_at, ends_at)) WHERE ((trashed_at IS NULL) AND (status = ANY (ARRAY['active'::text, 'closed'::text])));
+CREATE INDEX elections_purge_due ON app_open_vote.elections USING btree (purge_after) WHERE (trashed_at IS NOT NULL);
+CREATE UNIQUE INDEX idx_api_clients_key_hash ON app_open_vote.api_clients USING btree (key_hash) WHERE (key_hash IS NOT NULL);
+CREATE INDEX idx_api_clients_key_prefix ON app_open_vote.api_clients USING btree (key_prefix);
+CREATE INDEX idx_api_clients_owner ON app_open_vote.api_clients USING btree (owner_user_id);
+CREATE INDEX idx_audit_logs_created ON app_open_vote.audit_logs USING btree (created_at DESC);
+CREATE INDEX idx_audit_logs_election ON app_open_vote.audit_logs USING btree (election_id);
+CREATE INDEX idx_ballots_election ON app_open_vote.ballots USING btree (election_id);
+CREATE UNIQUE INDEX idx_ballots_election_receipt ON app_open_vote.ballots USING btree (election_id, receipt_hash) WHERE (receipt_hash IS NOT NULL);
+CREATE INDEX idx_credit_transactions_election ON app_open_vote.credit_transactions USING btree (election_id) WHERE (election_id IS NOT NULL);
+CREATE INDEX idx_credit_transactions_user ON app_open_vote.credit_transactions USING btree (user_id, created_at DESC);
+CREATE INDEX idx_elections_created_by ON app_open_vote.elections USING btree (created_by);
+CREATE INDEX idx_elections_nozolink_union ON app_open_vote.elections USING btree (nozolink_union_id) WHERE (nozolink_union_id IS NOT NULL);
+CREATE INDEX idx_elections_status ON app_open_vote.elections USING btree (status);
+CREATE INDEX idx_point_ledger_owner ON app_open_vote.point_ledger USING btree (owner_user_id, created_at DESC);
+CREATE INDEX idx_rate_limits_ip ON app_open_vote.rate_limits USING btree (ip_address);
+CREATE INDEX idx_union_point_ledger_union ON app_open_vote.union_point_ledger USING btree (union_id, created_at DESC);
+CREATE INDEX idx_voter_codes_code ON app_open_vote.voter_codes USING btree (code);
+CREATE INDEX idx_voter_codes_election ON app_open_vote.voter_codes USING btree (election_id);
+CREATE INDEX idx_voter_codes_is_used ON app_open_vote.voter_codes USING btree (is_used);
+CREATE UNIQUE INDEX idx_voter_registry_election_auth_user ON app_open_vote.voter_registry USING btree (election_id, auth_user_id) WHERE (auth_user_id IS NOT NULL);
+CREATE UNIQUE INDEX idx_voter_registry_election_email ON app_open_vote.voter_registry USING btree (election_id, lower(email)) WHERE (email IS NOT NULL);
+CREATE UNIQUE INDEX idx_voter_registry_election_phone ON app_open_vote.voter_registry USING btree (election_id, phone) WHERE (phone IS NOT NULL);
+CREATE UNIQUE INDEX idx_voter_registry_election_user ON app_open_vote.voter_registry USING btree (election_id, user_id) WHERE (user_id IS NOT NULL);
+CREATE INDEX idx_voter_registry_election_voted ON app_open_vote.voter_registry USING btree (election_id, has_voted);
+CREATE UNIQUE INDEX idx_voter_registry_token_hash ON app_open_vote.voter_registry USING btree (token_hash) WHERE (token_hash IS NOT NULL);
+CREATE INDEX idx_voter_registry_user ON app_open_vote.voter_registry USING btree (user_id) WHERE (user_id IS NOT NULL);
+CREATE INDEX open_vote_login_by_email ON app_open_vote.login_attempts USING btree (email_hash, created_at DESC);
+CREATE INDEX open_vote_login_by_ip ON app_open_vote.login_attempts USING btree (ip_hash, created_at DESC);
+CREATE INDEX open_vote_members_role_idx ON app_open_vote.members USING btree (role);
+CREATE INDEX open_vote_signup_by_email ON app_open_vote.signup_attempts USING btree (email_hash, created_at DESC);
+CREATE INDEX open_vote_signup_by_ip ON app_open_vote.signup_attempts USING btree (ip_hash, created_at DESC);
+CREATE INDEX sms_dispatch_election_idx ON app_open_vote.sms_dispatches USING btree (election_id);
+CREATE UNIQUE INDEX sms_dispatch_inflight ON app_open_vote.sms_dispatches USING btree (registry_id) WHERE (state = ANY (ARRAY['pending'::text, 'unknown'::text]));
+CREATE INDEX sms_dispatch_registry_idx ON app_open_vote.sms_dispatches USING btree (registry_id, state);
+CREATE UNIQUE INDEX voter_registry_code_hash_key ON app_open_vote.voter_registry USING btree (code_hash) WHERE (code_hash IS NOT NULL);
+CREATE UNIQUE INDEX voter_registry_election_normalized_phone ON app_open_vote.voter_registry USING btree (election_id, regexp_replace(phone, '[^0-9]'::text, ''::text, 'g'::text)) WHERE (phone IS NOT NULL);

@@ -1,0 +1,36 @@
+{
+  "source": "Supabase app_open_vote pg_catalog read-only on 2026-11-10",
+  "source_postgresql": "17.6",
+  "target_postgresql": "18.6 (not yet tested)",
+  "target_schema": "app_open_vote",
+  "target_auth_schema": "vote_auth",
+  "objects": {
+    "tables": 29,
+    "columns": 213,
+    "functions": 68,
+    "triggers": 15,
+    "indexes": 78,
+    "constraints": 101,
+    "foreign_keys": 29,
+    "rewritten_auth_foreign_keys": 12
+  },
+  "sql_sha256": {
+    "00_bootstrap.sql": "39d57a46e2ea5acf98177e56327621463ba4c2abd023627fd8afaf18adaf86ae",
+    "01_tables.sql": "2164c1de0a4aa0ef8e772435383bfd295746a1f380aa59f72b56ccba3113074d",
+    "02_constraints.sql": "8c8d797d01328c44c84741c7c1d05fa6f65b2935494dc3ab78671eeb7bb5fea4",
+    "03_indexes.sql": "7abfe508a199468b7be215b63583da0aa59d56af88aa83b07f54df2d761081a6",
+    "04_functions_01.sql": "653c943aa365455d10cccf60966a73d1bb661e8c60539c6b7ecb1c3c429cd3cf",
+    "04_functions_02.sql": "5949e08d12d1ed3f2d144d5cd5f8dcfbb6dc28762189a4694795c90f479a6042",
+    "04_functions_03.sql": "5b83fe736080f0aecac023fe67761da394ce26a5526f7044cfb41639c9edaaa4",
+    "04_functions_04.sql": "36dc73542590ac71dc23fab55c1f16e9fca20aeda31490e3f0791c624830a8bc",
+    "04_functions_05.sql": "04560b7b6322bc4db336ef5e056f26006753e58f1cc81f2cc33d48ee1a185719",
+    "04_functions_06.sql": "614a084f5e82cda781bcbb5ecfcf0de7bed1ed8a8697dab6f8c4d99197ddf87f",
+    "04_functions_07.sql": "22f87ec18e0726d0bd0ec4b181be200f2ce0a8a45478db0c0b86f9571f0ff15d",
+    "04_functions_08.sql": "81a5abba404bba34a471fc4f0a138ac94ae9cbac452139c25aeefb42108d89cd",
+    "04_functions_09.sql": "00f2ec5d8d27c0d3aaaf8201e1d3723fd17e4d077bf39f4e1c0a706c7a76e3aa",
+    "04_functions_security.sql": "9d175455bec0fbd8b4ddd05dc5c09722a43a7638013cd87c5096104fdca54a92",
+    "05_triggers.sql": "39406ea2c91e90e964e54af2534fff802bc5492fc288db3b20770b5d453e9e8a",
+    "06_runtime_privileges.sql": "ca07b50267fa1ee1705b7c33249933f2abda54a3c2a3f0706a90ad4c1698a9b6",
+    "07_operational_defaults.sql": "fdd3f4fc953e36842c96e35826295131aac0e72ecc2f9810559078f5241b3b8c"
+  }
+}
