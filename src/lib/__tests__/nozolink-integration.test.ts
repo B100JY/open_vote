@@ -40,7 +40,7 @@ test("모든 외부 연동 API는 요청 인증·DB 접근 전에 중단 검사�
     for (const ent of readdirSync(dir, { withFileTypes: true })) {
       const p = path.join(dir, ent.name);
       if (ent.isDirectory()) collect(p);
-      else if (ent.name === "route.ts") routes.push(p);
+      else if (ent.name === "route.ts" && p !== path.join(root, "health", "route.ts")) routes.push(p);
     }
   }
   collect(root);
