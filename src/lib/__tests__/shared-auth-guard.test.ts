@@ -94,6 +94,13 @@ test("공유 auth 프로젝트에 대한 앱 간 파괴 행위가 없다", () =>
 
     for (const rule of RULES) {
       for (const match of content.matchAll(rule.pattern)) {
+        // Better Auth는 독립 vote_auth DB만 관리한다. 중앙 어댑터의 client.signOut()
+        // 호출만 예외로 인정하고 공유 Supabase의 무인자 signOut은 계속 금지한다.
+        const independentSignOut = rel === "lib/client-auth.ts"
+          && rule.label === "인자 없는 signOut()"
+          && content.slice(Math.max(0, match.index - 7), match.index) === " client"
+          && content.includes("const client = await getAwsAuthClient()");
+        if (independentSignOut) continue;
         violations.push(
           `src/${rel}:${lineOf(content, match.index)} — ${rule.label}\n    ${rule.why}`,
         );
@@ -108,11 +115,11 @@ test("공유 auth 프로젝트에 대한 앱 간 파괴 행위가 없다", () =>
   );
 });
 
-test("로그아웃 두 곳이 실제로 scope: local 을 넘긴다", () => {
+test("공유 Supabase 로그아웃은 중앙 어댑터와 유권자 인증에 local scope를 명시한다", () => {
   // 위 규칙은 "나쁜 형태의 부재"만 본다. 호출 자체가 사라져도 통과하므로,
   // 의도한 형태가 살아 있는지 양성으로 확인한다.
   const targets = [
-    "components/admin-gate.tsx",
+    "lib/client-auth.ts",
     "app/vote/[id]/auth/auth-client.tsx",
   ];
 
@@ -123,5 +130,10 @@ test("로그아웃 두 곳이 실제로 scope: local 을 넘긴다", () => {
       /\.signOut\s*\(\s*\{\s*scope:\s*["']local["']\s*\}\s*\)/,
       `src/${rel} 에 signOut({ scope: "local" }) 이 없습니다`,
     );
+  }
+  const central = readFileSync(path.join(SRC_ROOT, "lib/client-auth.ts"), "utf8");
+  assert.match(central, /const client = await getAwsAuthClient\(\);[\s\S]*?client\.signOut\(\)/);
+  for (const rel of ["components/admin-gate.tsx", "components/site-nav.tsx", "app/settings/settings-client.tsx"]) {
+    assert.match(readFileSync(path.join(SRC_ROOT, rel), "utf8"), /signOutMember\(/);
   }
 });

@@ -5,8 +5,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { LogIn, LogOut, Save } from "lucide-react";
 import { Alert, Button, Field, Panel } from "@/components/ui";
-import { authHeaders } from "@/lib/client-auth";
-import { getBrowserSupabase } from "@/lib/supabase/browser";
+import { authHeaders, getClientAuthMode, signOutMember } from "@/lib/client-auth";
 
 type Member = {
   email: string;
@@ -31,18 +30,34 @@ export function SettingsClient() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [provider, setProvider] = useState<"legacy" | "aws" | null>(null);
 
   useEffect(() => {
-    authHeaders()
-      .then((headers) => (headers.Authorization ? fetch("/api/auth/me", { headers, cache: "no-store" }) : null))
-      .then(async (response) => {
-        if (!response?.ok) return;
+    let live = true;
+    async function load() {
+      try {
+        const mode = await getClientAuthMode();
+        if (!live) return;
+        setProvider(mode);
+        const headers = await authHeaders();
+        if (mode === "legacy" && !headers.Authorization) return;
+        const response = await fetch("/api/auth/me", {
+          headers, credentials: "same-origin", cache: "no-store",
+        });
+        if (!response.ok) {
+          if (response.status !== 401) throw new Error("MEMBER_READ_FAILED");
+          return;
+        }
         const result = (await response.json()) as { member: Member };
-        setMember(result.member);
-        setName(result.member.display_name);
-      })
-      .catch(() => setError("계정 정보를 불러오지 못했습니다."))
-      .finally(() => setChecking(false));
+        if (live) { setMember(result.member); setName(result.member.display_name); }
+      } catch {
+        if (live) setError("계정 정보를 불러오지 못했습니다.");
+      } finally {
+        if (live) setChecking(false);
+      }
+    }
+    void load();
+    return () => { live = false; };
   }, []);
 
   async function save(event: React.FormEvent<HTMLFormElement>) {
@@ -53,6 +68,7 @@ export function SettingsClient() {
     try {
       const response = await fetch("/api/auth/me", {
         method: "PATCH",
+        credentials: "same-origin",
         headers: { "Content-Type": "application/json", ...(await authHeaders()) },
         body: JSON.stringify({ displayName: name }),
       });
@@ -68,9 +84,13 @@ export function SettingsClient() {
   }
 
   async function signOut() {
-    // 공유 auth 라 반드시 local: 이 브라우저의 모아이투표 세션만 끝낸다.
-    await getBrowserSupabase()?.auth.signOut({ scope: "local" });
-    router.push("/");
+    try {
+      await signOutMember();
+      router.push("/");
+      router.refresh();
+    } catch {
+      setError("로그아웃하지 못했습니다. 다시 시도해주세요.");
+    }
   }
 
   if (checking) {
@@ -114,8 +134,9 @@ export function SettingsClient() {
         </dl>
         {!member.google_linked ? (
           <p className="mt-3 break-keep text-xs leading-5 text-slate-500">
-            구글로 로그인하려면 로그아웃한 뒤 &lsquo;구글 계정으로 시작하기&rsquo;를 누르세요. 같은 이메일의 구글
-            계정이면 이 계정으로 그대로 이어집니다.
+            {provider === "aws"
+              ? "새 로그인에서는 이메일만 같다는 이유로 계정을 자동 연결하지 않습니다. 관리자에게 계정 확인을 요청해주세요."
+              : "구글로 로그인하려면 로그아웃한 뒤 ‘구글 계정으로 시작하기’를 누르세요. 기존 인증에서는 같은 이메일로 이어질 수 있습니다."}
           </p>
         ) : null}
       </Panel>

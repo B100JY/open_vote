@@ -6,6 +6,7 @@ import { getServiceDbSupabase } from "@/lib/supabase/server";
 import { getAwsBackendMode } from "@/lib/aws/backend-mode";
 import { getAwsRequestMember } from "@/lib/aws/request-member";
 import { getAwsPool } from "@/lib/aws/db";
+import { isSameOriginMutation } from "@/lib/aws/origin-guard";
 
 export const dynamic = "force-dynamic";
 
@@ -49,6 +50,9 @@ export async function GET(request: Request) {
 export async function PATCH(request: Request) {
   const mode = getAwsBackendMode();
   if (mode === "misconfigured") return NextResponse.json({ error: "인증 전환 설정 오류" }, { status: 503 });
+  if (mode === "aws" && !isSameOriginMutation(request)) {
+    return NextResponse.json({ error: "요청 출처를 확인할 수 없습니다." }, { status: 403 });
+  }
 
   let user: Awaited<ReturnType<typeof getAwsRequestMember>> | Awaited<ReturnType<typeof getRequestMember>>;
   try {

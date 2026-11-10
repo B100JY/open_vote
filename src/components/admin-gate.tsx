@@ -5,88 +5,142 @@ import { LogOut, ShieldCheck } from "lucide-react";
 import { Alert, Button, Panel } from "@/components/ui";
 import { googleErrorMessage } from "@/lib/google-oauth-messages";
 import { getBrowserSupabase } from "@/lib/supabase/browser";
+import { getClientAuthMode, signInMemberWithGoogle, signOutMember, type ClientAuthMode } from "@/lib/client-auth";
 
 type Role = "pending" | "creator" | "admin" | "suspended";
-type GateState = "checking" | "anonymous" | "pending" | "creator" | "admin" | "forbidden";
+type GateState = "checking" | "anonymous" | "pending" | "creator" | "admin" | "forbidden" | "unavailable";
 type MemberResponse = { member: { email: string; display_name: string; role: Role; email_verified: boolean } };
 
 export function AdminGate({ children, adminOnly = false }: { children: React.ReactNode; adminOnly?: boolean }) {
   const [state, setState] = useState<GateState>("checking");
   const [identity, setIdentity] = useState("");
   const [error, setError] = useState("");
+  const [provider, setProvider] = useState<ClientAuthMode | null>(null);
 
   useEffect(() => {
-    const supabase = getBrowserSupabase();
-    if (!supabase) {
-      setError("인증 환경 설정이 누락되었습니다.");
-      setState("anonymous");
-      return;
-    }
-
+    let live = true;
     let revision = 0;
-    let currentUserId: string | undefined;
-    async function check(accessToken: string | undefined, userId?: string) {
+    let unsubscribe: (() => void) | undefined;
+
+    async function checkLegacy(token: string | undefined, userId?: string) {
       const current = ++revision;
-      if (userId !== currentUserId) {
-        currentUserId = userId;
-        setIdentity(userId ?? "");
-        setState("checking");
-      }
-      if (!accessToken) {
-        setState("anonymous");
-        return;
-      }
+      if (!live) return;
+      setIdentity(userId ?? "");
+      setState(token ? "checking" : "anonymous");
+      if (!token) return;
       try {
         const response = await fetch("/api/auth/me", {
-          headers: { Authorization: `Bearer ${accessToken}` },
+          headers: { Authorization: `Bearer ${token}` },
           cache: "no-store",
         });
-        if (current !== revision) return;
-        if (!response.ok) {
-          setState("forbidden");
+        if (!live || current !== revision) return;
+        if (!response.ok) { setState("forbidden"); return; }
+        const result = (await response.json()) as MemberResponse;
+        if (!live || current !== revision) return;
+        setState(result.member.role === "admin" ? "admin" :
+          result.member.role === "creator" ? "creator" : "pending");
+      } catch {
+        if (live && current === revision) setState("forbidden");
+      }
+    }
+
+    async function checkAws() {
+      const current = ++revision;
+      try {
+        const response = await fetch("/api/auth/me", {
+          credentials: "same-origin", cache: "no-store",
+        });
+        if (!live || current !== revision) return;
+        if (response.status === 401) { setIdentity(""); setState("anonymous"); return; }
+        if (!response.ok) { setState("unavailable"); return; }
+        const result = (await response.json()) as MemberResponse & { member: { id: string } };
+        if (!live || current !== revision) return;
+        setIdentity(result.member.id);
+        setState(result.member.role === "admin" ? "admin" :
+          result.member.role === "creator" ? "creator" : "pending");
+      } catch {
+        if (live && current === revision) setState("unavailable");
+      }
+    }
+
+    async function initialize() {
+      try {
+        const mode = await getClientAuthMode();
+        if (!live) return;
+        setProvider(mode);
+        if (mode === "aws") {
+          await checkAws();
           return;
         }
-        const result = (await response.json()) as MemberResponse;
-        setState(result.member.role === "admin" ? "admin" : result.member.role === "creator" ? "creator" : "pending");
+        const supabase = getBrowserSupabase();
+        if (!supabase) {
+          setError("인증 환경 설정이 누락되었습니다.");
+          setState("unavailable");
+          return;
+        }
+        // 레거시 Google 해시 교환은 AWS Better Auth의 콜백과 분리한다.
+        const hash = new URLSearchParams(window.location.hash.slice(1));
+        const tokenHash = hash.get("gauth");
+        const failure = hash.get("gauth_error");
+        if (tokenHash || failure) {
+          window.history.replaceState(null, "", window.location.pathname + window.location.search);
+          if (failure) setError(googleErrorMessage(failure));
+          else {
+            const { error: otpError } = await supabase.auth.verifyOtp({
+              token_hash: tokenHash!, type: "magiclink",
+            });
+            if (otpError) setError(googleErrorMessage("server"));
+          }
+        }
+        if (!live) return;
+        const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+          void checkLegacy(session?.access_token, session?.user.id);
+        });
+        unsubscribe = () => subscription.unsubscribe();
+        const { data } = await supabase.auth.getSession();
+        if (live) await checkLegacy(data.session?.access_token, data.session?.user.id);
       } catch {
-        if (current === revision) setState("forbidden");
+        if (live) {
+          setError("로그인 정보를 확인하지 못했습니다.");
+          setState("unavailable");
+        }
       }
     }
 
-    // 구글 콜백이 fragment 로 넘긴 1회용 token_hash 로 세션을 연다. 주소창에서는 바로 지운다.
-    async function redeemGoogle(): Promise<void> {
-      const hash = new URLSearchParams(window.location.hash.slice(1));
-      const tokenHash = hash.get("gauth");
-      const failure = hash.get("gauth_error");
-      if (!tokenHash && !failure) return;
-      window.history.replaceState(null, "", window.location.pathname + window.location.search);
-      if (failure) {
-        setError(googleErrorMessage(failure));
-        return;
-      }
-      const { error: otpError } = await supabase!.auth.verifyOtp({ token_hash: tokenHash!, type: "magiclink" });
-      if (otpError) setError(googleErrorMessage("server"));
-    }
-
-    redeemGoogle()
-      .catch(() => setError(googleErrorMessage("server")))
-      .then(() => supabase.auth.getSession())
-      .then(({ data }) => check(data.session?.access_token,data.session?.user.id))
-      .catch(() => setState("anonymous"));
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
-      void check(session?.access_token,session?.user.id);
-    });
-    return () => { revision++; subscription.unsubscribe(); };
+    void initialize();
+    return () => { live = false; revision++; unsubscribe?.(); };
   }, []);
 
   async function signOut() {
-    await getBrowserSupabase()?.auth.signOut({ scope: "local" });
-    setState("anonymous");
+    try {
+      await signOutMember();
+      setIdentity("");
+      setState("anonymous");
+    } catch {
+      setError("로그아웃하지 못했습니다. 다시 시도해주세요.");
+    }
+  }
+
+  async function startGoogle() {
+    setError("");
+    try {
+      await signInMemberWithGoogle();
+    } catch {
+      setError(googleErrorMessage("server"));
+    }
   }
 
   if (state === "checking") return (
     <Panel className="mx-auto max-w-md p-6 text-center">
       <h1 className="text-lg font-semibold">모아이투표 로그인 확인 중</h1>
+    </Panel>
+  );
+
+  if (state === "unavailable") return (
+    <Panel className="mx-auto max-w-md p-6 text-center">
+      <h1 className="text-lg font-semibold">로그인 정보를 확인할 수 없습니다</h1>
+      <p className="mt-2 text-sm text-slate-600">잠시 후 다시 시도해 주세요.</p>
+      {error ? <div className="mt-4"><Alert>{error}</Alert></div> : null}
     </Panel>
   );
 
@@ -117,15 +171,19 @@ export function AdminGate({ children, adminOnly = false }: { children: React.Rea
         투표 만들기와 관리는 가입한 회원만 할 수 있습니다. <br />
         투표 참여는 가입 없이 가능합니다.
       </p>
-      <a
-        href="/api/auth/google/start"
-        className="mt-5 inline-flex min-h-12 w-full items-center justify-center gap-3 rounded-lg border border-[var(--border)] bg-white px-4 text-base font-semibold text-slate-800 transition hover:bg-slate-50"
-      >
-        <GoogleMark />
-        구글 계정으로 시작하기
-      </a>
+      {provider === "aws" ? (
+        <button type="button" onClick={() => void startGoogle()}
+          className="mt-5 inline-flex min-h-12 w-full items-center justify-center gap-3 rounded-lg border border-[var(--border)] bg-white px-4 text-base font-semibold text-slate-800 transition hover:bg-slate-50">
+          <GoogleMark /> 구글 계정으로 시작하기
+        </button>
+      ) : (
+        <a href="/api/auth/google/start"
+          className="mt-5 inline-flex min-h-12 w-full items-center justify-center gap-3 rounded-lg border border-[var(--border)] bg-white px-4 text-base font-semibold text-slate-800 transition hover:bg-slate-50">
+          <GoogleMark /> 구글 계정으로 시작하기
+        </a>
+      )}
       {error ? <div className="mt-4"><Alert>{error}</Alert></div> : null}
-      {process.env.NODE_ENV === "development" ? <p className="mt-4 text-sm leading-6 text-slate-600">로컬 개발 서버에서는 같은 PC의 터미널에서 <code className="rounded bg-slate-100 px-1.5 py-1 font-mono text-xs">npm run dev:admin-login</code>을 실행한 뒤, <strong>지금 사용 중인 이 브라우저의 주소창</strong>에 Ctrl+V로 복사된 로그인 주소를 붙여넣고 Enter를 누르세요. Google OAuth 설정은 필요하지 않습니다.</p> : null}
+      {provider === "legacy" && process.env.NODE_ENV === "development" ? <p className="mt-4 text-sm leading-6 text-slate-600">로컬 개발 서버에서는 같은 PC의 터미널에서 <code className="rounded bg-slate-100 px-1.5 py-1 font-mono text-xs">npm run dev:admin-login</code>을 실행한 뒤, <strong>지금 사용 중인 이 브라우저의 주소창</strong>에 Ctrl+V로 복사된 로그인 주소를 붙여넣고 Enter를 누르세요. Google OAuth 설정은 필요하지 않습니다.</p> : null}
     </Panel>
   );
 }

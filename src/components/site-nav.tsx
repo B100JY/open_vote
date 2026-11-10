@@ -5,6 +5,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { ArrowUpRight, LogIn, LogOut } from "lucide-react";
 import { useEffect, useState } from "react";
 import { getBrowserSupabase } from "@/lib/supabase/browser";
+import { getClientAuthMode, signOutMember } from "@/lib/client-auth";
 
 const items = [
   { href: "/", label: "홈" },
@@ -22,42 +23,88 @@ export function SiteNav() {
   const [signingOut, setSigningOut] = useState(false);
   const [logoutError, setLogoutError] = useState("");
   useEffect(() => {
-    const supabase = getBrowserSupabase();
-    if (!supabase) return;
     let live = true, revision = 0;
-    let checkedToken: string | null | undefined;
+    let unsubscribe: (() => void) | undefined;
     const controller = new AbortController();
-    async function check(token?: string) {
-      const value = token ?? null;
-      if (value === checkedToken) return;
-      checkedToken = value;
-      const request = ++revision;
-      if (live) setSignedIn(Boolean(token));
-      if (live) setIsAdmin(false);
-      if (!token) { if (live) setIsAdmin(false); return; }
+
+    async function checkLegacy(token?: string) {
+      const current = ++revision;
+      if (live) { setSignedIn(Boolean(token)); setIsAdmin(false); }
+      if (!token) return;
       try {
-        const response = await fetch("/api/auth/me", { headers: { Authorization: `Bearer ${token}` }, cache: "no-store", signal: controller.signal });
+        const response = await fetch("/api/auth/me", {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: "no-store", signal: controller.signal,
+        });
+        if (!live || current !== revision) return;
         const result = response.ok ? await response.json() : null;
-        if (live && request === revision) setIsAdmin(result?.member?.role === "admin");
-      } catch { if (live && request === revision) setIsAdmin(false); }
+        if (live && current === revision) setIsAdmin(result?.member?.role === "admin");
+      } catch {
+        if (live && current === revision) setIsAdmin(false);
+      }
     }
-    // INITIAL_SESSION과 getSession의 중복 조회는 같은 토큰으로 묶는다. 폴링하지 않는다.
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => { void check(session?.access_token); });
-    void supabase.auth.getSession().then(({ data }) => check(data.session?.access_token)).catch(() => check());
-    return () => { live = false; revision++; controller.abort(); subscription.unsubscribe(); };
+
+    async function checkAws() {
+      const current = ++revision;
+      try {
+        const response = await fetch("/api/auth/me", {
+          credentials: "same-origin", cache: "no-store", signal: controller.signal,
+        });
+        if (!live || current !== revision) return;
+        const result = response.ok ? await response.json() : null;
+        setSignedIn(Boolean(result?.member));
+        setIsAdmin(result?.member?.role === "admin");
+      } catch {
+        if (live && current === revision) { setSignedIn(false); setIsAdmin(false); }
+      }
+    }
+
+    async function initialize() {
+      try {
+        const mode = await getClientAuthMode();
+        if (!live) return;
+        if (mode === "aws") {
+          await checkAws();
+          window.addEventListener("moai-auth-changed", checkAws);
+          unsubscribe = () => window.removeEventListener("moai-auth-changed", checkAws);
+          return;
+        }
+        const supabase = getBrowserSupabase();
+        if (!supabase) return;
+        let checkedToken: string | null | undefined;
+        const checkDistinct = (token?: string) => {
+          if ((token ?? null) === checkedToken) return;
+          checkedToken = token ?? null;
+          void checkLegacy(token);
+        };
+        const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+          checkDistinct(session?.access_token);
+        });
+        unsubscribe = () => subscription.unsubscribe();
+        const { data } = await supabase.auth.getSession();
+        if (live) checkDistinct(data.session?.access_token);
+      } catch {
+        if (live) { setSignedIn(false); setIsAdmin(false); }
+      }
+    }
+
+    void initialize();
+    return () => { live = false; revision++; controller.abort(); unsubscribe?.(); };
   }, []);
+
   async function signOut() {
-    const supabase = getBrowserSupabase();
-    if (!supabase || signingOut) return;
+    if (signingOut) return;
     setSigningOut(true); setLogoutError("");
     try {
-      const { error } = await supabase.auth.signOut({ scope: "local" });
-      if (error) throw error;
+      await signOutMember();
       setSignedIn(false); setIsAdmin(false);
       router.replace("/");
       router.refresh();
-    } catch { setLogoutError("로그아웃하지 못했습니다. 다시 시도해주세요."); }
-    finally { setSigningOut(false); }
+    } catch {
+      setLogoutError("로그아웃하지 못했습니다. 다시 시도해주세요.");
+    } finally {
+      setSigningOut(false);
+    }
   }
   const adminActive = ["/admin/manage", "/admin/members", "/admin/credits", "/admin/notifications"].some(path => pathname === path || pathname.startsWith(`${path}/`));
   return (
