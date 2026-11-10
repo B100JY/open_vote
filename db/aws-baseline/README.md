@@ -28,7 +28,7 @@
 
 ## 새 DB 초기 적용 순서(공통 인프라가 승인한 후 수행)
 
-1. **Better Auth 테이블 먼저:** `drizzle/aws/0000_jazzy_lorna_dane.sql`, `drizzle/aws/runtime-grants.sql` (vote_auth 스키마/4개 테이블)
+1. **Better Auth 테이블 먼저:** `drizzle/aws/0000_jazzy_lorna_dane.sql` → `drizzle/aws/0001_condemned_doomsday.sql`(Google provider+sub 유일 인덱스) → `drizzle/aws/runtime-grants.sql` (vote_auth 스키마/4개 테이블)
 2. `00_bootstrap.sql` — `app_open_vote`, `extensions`, pgcrypto + uuid-ossp, `rate_limits_id_seq`
 3. `01_tables.sql` — 29개 테이블
 4. `02_constraints.sql` — 모든 PK/UNIQUE/CHECK/FK, auth.users FK만 `vote_auth."user"(id)`로 전환

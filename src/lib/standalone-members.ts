@@ -16,6 +16,12 @@ export type Member = {
 export { normalizeSignupEmail } from "@/lib/member-fields";
 
 export async function getMemberByAuthId(authUserId: string): Promise<Member | null> {
+  if (process.env.VOTE_AWS_DATA_PREVIEW === "true") {
+    const [{ getAwsPool }, { readAwsMemberByAuthId }] = await Promise.all([
+      import("@/lib/aws/db"), import("@/lib/aws/read-model"),
+    ]);
+    return readAwsMemberByAuthId(getAwsPool(), authUserId);
+  }
   const { data, error } = await getServiceDbSupabase()
     .from("members")
     .select("id, auth_user_id, email, display_name, role, email_verified, created_at")

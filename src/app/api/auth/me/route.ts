@@ -34,10 +34,23 @@ export async function PATCH(request: Request) {
   const name = normalizeDisplayName(body?.displayName);
   if (!name) return NextResponse.json({ error: "이름은 2자 이상 60자 이하로 입력해 주세요." }, { status: 400 });
 
-  const { error } = await getServiceDbSupabase()
-    .from("members")
-    .update({ display_name: name })
-    .eq("id", user.member.id);
-  if (error) return NextResponse.json({ error: "이름을 저장하지 못했습니다." }, { status: 500 });
+  try {
+    if (process.env.VOTE_AWS_DATA_PREVIEW === "true") {
+      const { getAwsPool } = await import("@/lib/aws/db");
+      const changed = await getAwsPool().query(
+        "UPDATE app_open_vote.members SET display_name=$1,updated_at=now() WHERE id=$2::uuid AND auth_user_id=$3::uuid RETURNING id",
+        [name, user.member.id, user.user.id],
+      );
+      if (changed.rowCount !== 1) throw new Error("MEMBER_NOT_FOUND");
+    } else {
+      const { error } = await getServiceDbSupabase()
+        .from("members")
+        .update({ display_name: name })
+        .eq("id", user.member.id);
+      if (error) throw new Error("UPDATE_FAILED");
+    }
+  } catch {
+    return NextResponse.json({ error: "이름을 저장하지 못했습니다." }, { status: 500 });
+  }
   return NextResponse.json(memberBody(user, name), { headers: { "Cache-Control": "no-store" } });
 }

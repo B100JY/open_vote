@@ -2,6 +2,8 @@ import { NextResponse } from "next/server";
 import { jsonError } from "@/lib/api-response";
 import { requireVoteCreator } from "@/lib/supabase/auth";
 import { getServiceSupabase } from "@/lib/supabase/server";
+import { getAwsPool } from "@/lib/aws/db";
+import { readAwsCredits } from "@/lib/aws/read-model";
 import { getCreditPerVoter, getSmsPrices } from "@/lib/billing";
 
 export const dynamic = "force-dynamic";
@@ -15,10 +17,17 @@ export async function GET(request: Request) {
     }
 
     const userId = auth.user.user.id;
-    const supabase = getServiceSupabase();
-
-    const [{ data: account }, { data: transactions, error: txError }] =
-      await Promise.all([
+    const awsPreview = process.env.VOTE_AWS_DATA_PREVIEW === "true";
+    let balance: number;
+    let transactions: Awaited<ReturnType<typeof readAwsCredits>>["transactions"] | null = null;
+    if (awsPreview) {
+      const data = await readAwsCredits(getAwsPool(), userId);
+      balance = data.balance;
+      transactions = data.transactions;
+    } else {
+      const supabase = getServiceSupabase();
+      const [{ data: account }, { data: history, error: txError }] =
+        await Promise.all([
         supabase
           .from("credit_accounts")
           .select("balance, updated_at")
@@ -32,12 +41,15 @@ export async function GET(request: Request) {
           .limit(50),
       ]);
 
-    if (txError) {
-      return jsonError("포인트 내역을 불러오지 못했습니다.", 500, txError.message);
+      if (txError) {
+        return jsonError("포인트 내역을 불러오지 못했습니다.", 500, txError.message);
+      }
+      balance = account?.balance ?? 0;
+      transactions = history ?? [];
     }
 
     return NextResponse.json({
-      balance: account?.balance ?? 0,
+      balance,
       unitPrice: getCreditPerVoter(),
       smsPrices: getSmsPrices(),
       isAdmin: auth.isAdmin,

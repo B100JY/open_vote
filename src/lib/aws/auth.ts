@@ -1,7 +1,8 @@
 import "server-only";
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "@better-auth/drizzle-adapter";
-import { getAwsDb } from "./db";
+import { getAwsDb, getAwsPool } from "./db";
+import { canCreateAwsMemberSession } from "./authorization";
 import * as schema from "./auth-schema";
 
 let instance: ReturnType<typeof createAwsAuth> | undefined;
@@ -35,6 +36,20 @@ function createAwsAuth() {
     emailAndPassword: { enabled: false },
     socialProviders: {
       google: { clientId, clientSecret, disableSignUp: true },
+    },
+    databaseHooks: {
+      // 이관된 UUID 및 Google sub가 없는 계정은 이메일 일치만으로 연결하지 않는다.
+      user: { create: { before: async () => false } },
+      account: { create: { before: async () => false } },
+      session: {
+        create: {
+          before: async (session) => {
+            // 인증된 Google 계정이어도 앱 회원이 정지·승인 대기면 세션 차단.
+            if (!await canCreateAwsMemberSession(getAwsPool(), session.userId)) return false;
+            return { data: session };
+          },
+        },
+      },
     },
   });
 }

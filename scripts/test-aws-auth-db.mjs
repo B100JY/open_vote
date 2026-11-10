@@ -34,6 +34,7 @@ try {
   const ddl = await readFile("drizzle/aws/0000_jazzy_lorna_dane.sql", "utf8");
   assert.match(ddl, /^CREATE SCHEMA IF NOT EXISTS "vote_auth";/);
   sql(ddl);
+  sql(await readFile("drizzle/aws/0001_condemned_doomsday.sql", "utf8"));
   sql(await readFile("drizzle/aws/runtime-grants.sql", "utf8"));
 
   const inventory = JSON.parse(sql(`select json_agg(tablename order by tablename)

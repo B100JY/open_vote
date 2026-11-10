@@ -45,3 +45,7 @@ next-env.d.ts
 /.mcp.json
 /.codex-logs/
 /.claude/
+
+# AWS 이전 중 개인정보·인증 원본 자료는 Git에 절대 포함하지 않음
+/db/aws-private/
+/docs/browser-test-2026-10-22/participants.csv

@@ -5,6 +5,10 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:net";
+import { Client } from "pg";
+import { importLegacyIdentities, validateLegacyIdentitySnapshot } from "../src/lib/aws/legacy-identity-import.ts";
+import { canCreateAwsMemberSession } from "../src/lib/aws/authorization.ts";
+import { readAwsMemberByAuthId, readAwsCredits, readAwsHomeElections, readAwsElectionStats } from "../src/lib/aws/read-model.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -47,6 +51,7 @@ try {
   started = true;
   sql("CREATE ROLE open_vote_app NOLOGIN; CREATE ROLE open_vote_migrate NOLOGIN;");
   sql(await read("drizzle/aws/0000_jazzy_lorna_dane.sql"));
+  sql(await read("drizzle/aws/0001_condemned_doomsday.sql"));
   sql(await read("drizzle/aws/runtime-grants.sql"));
   for(const file of files) {
     try {
@@ -160,6 +165,95 @@ try {
   assert.equal(qn(`SELECT count(*) FROM app_open_vote.audit_elections WHERE election_id='${auditElectionId}' AND final_event IS NOT NULL`),1);
   assert.throws(()=>appSql(`DELETE FROM app_open_vote.ballots WHERE election_id='${auditElectionId}'`));
   console.log("PASS production SQL paid audited election / atomic debit / commitment / immutable finalization");
+
+  // 기존 auth.users UUID와 Google sub를 독립 DB에 안전하게 1:1 보존한다.
+  const memberOne = "22222222-2222-4222-8222-222222222222";
+  const memberTwo = "33333333-3333-4333-8333-333333333333";
+  const fixture = {
+    format: "open-vote-auth-identity-v1",
+    members: [
+      {
+        auth_user_id: memberOne, email: "GOOGLE@EXAMPLE.INVALID",
+        display_name: "구글 회원", role: "creator", email_verified: true,
+        origin_app: "open_vote", google_sub: "123456789012345678901",
+      },
+      {
+        auth_user_id: memberTwo, email: "legacy@example.invalid",
+        display_name: "구형 회원", role: "suspended", email_verified: false,
+        origin_app: "open_vote", google_sub: null,
+      },
+    ],
+  };
+  assert.throws(() => validateLegacyIdentitySnapshot({
+    ...fixture,
+    members: [{ ...fixture.members[0], origin_app: "nozolink" }],
+  }), /FOREIGN_AUTH_APP/);
+  assert.throws(() => validateLegacyIdentitySnapshot({
+    ...fixture,
+    members: [{ ...fixture.members[0], email_verified: false }],
+  }), /UNVERIFIED_GOOGLE_IDENTITY/);
+  assert.throws(() => validateLegacyIdentitySnapshot({
+    ...fixture,
+    members: [fixture.members[0], { ...fixture.members[1], google_sub: fixture.members[0].google_sub }],
+  }), /UNVERIFIED_GOOGLE_IDENTITY|DUPLICATE_GOOGLE_SUB/);
+  const normalized = validateLegacyIdentitySnapshot(fixture);
+  assert.equal(normalized.members[0].email, "google@example.invalid");
+  const authClient = new Client({
+    host: "127.0.0.1", port: Number(port), user: "postgres", database: "postgres",
+  });
+  await authClient.connect();
+  try {
+    assert.deepEqual(await importLegacyIdentities(authClient, normalized),
+      { users: 2, googleLinked: 1, requiresSeparateVerification: 1 });
+    assert.deepEqual(await importLegacyIdentities(authClient, normalized),
+      { users: 2, googleLinked: 1, requiresSeparateVerification: 1 });
+    assert.equal(qn(`SELECT count(*) FROM vote_auth.account WHERE provider_id='google'`),1);
+    assert.equal(qn(`SELECT count(*) FROM vote_auth."user" WHERE id IN ('${memberOne}','${memberTwo}')`),2);
+    assert.equal(sql(`SELECT user_id FROM vote_auth.account WHERE account_id='123456789012345678901'`),memberOne);
+    // 구글 provider+sub가 이미 연결되었으면 다른 회원에게 중복 저장 불가.
+    assert.throws(() => sql(`INSERT INTO vote_auth.account(
+      id,account_id,provider_id,user_id)
+      VALUES (gen_random_uuid(),'123456789012345678901','google','${memberTwo}')`));
+    await assert.rejects(importLegacyIdentities(authClient, validateLegacyIdentitySnapshot({
+      ...fixture,
+      members: [{ ...fixture.members[0], google_sub: "999999999999999999999" }],
+    })), /EXISTING_AUTH_ACCOUNT_CONFLICT/);
+    await assert.rejects(importLegacyIdentities(authClient, validateLegacyIdentitySnapshot({
+      ...fixture, members: [{ ...fixture.members[0], email: "different@example.invalid" }],
+    })), /AUTH_USER_OWNERSHIP_CONFLICT/);
+    assert.equal(qn(`SELECT count(*) FROM vote_auth.account WHERE provider_id='google'`),1);
+
+    // Postgres 읽기 모델과 세션 권한: 기존 DTO의 UUID/타입을 유지하며 정지·미인증은 차단.
+    sql(`INSERT INTO app_open_vote.members(auth_user_id,email,display_name,role,email_verified)
+      VALUES ('${memberOne}','google@example.invalid','구글 회원','creator',true),
+             ('${memberTwo}','legacy@example.invalid','구형 회원','suspended',false);`);
+    assert.equal(await canCreateAwsMemberSession(authClient,memberOne),true);
+    assert.equal(await canCreateAwsMemberSession(authClient,memberTwo),false);
+    assert.equal(await canCreateAwsMemberSession(authClient,"invalid-uuid"),false);
+    assert.equal((await readAwsMemberByAuthId(authClient,memberOne))?.email,"google@example.invalid");
+    assert.equal((await readAwsMemberByAuthId(authClient,memberOne))?.role,"creator");
+    const memberData = await readAwsMemberByAuthId(authClient,memberOne);
+    assert.match(memberData.created_at,/^[0-9]{4}-[0-9]{2}-[0-9]{2}T/);
+    assert.equal(await readAwsMemberByAuthId(authClient,"44444444-4444-4444-8444-444444444444"),null);
+
+    sql(`UPDATE app_open_vote.members SET role='suspended' WHERE auth_user_id='${memberOne}';`);
+    assert.equal(await canCreateAwsMemberSession(authClient,memberOne),false);
+    sql(`UPDATE app_open_vote.members SET role='creator' WHERE auth_user_id='${memberOne}';`);
+    const publicRows=await readAwsHomeElections(authClient,Date.now());
+    assert.ok(publicRows.some(x=>x.id===electionId && x.status==="closed"));
+    assert.ok(publicRows.some(x=>x.id===auditElectionId && x.status==="closed"));
+    assert.ok(publicRows.every(x=>typeof x.id==="string" && typeof x.name==="string"));
+    const tally=await readAwsElectionStats(authClient,electionId);
+    assert.equal(tally.ballots.total,1);
+    const credits=await readAwsCredits(authClient,user);
+    assert.equal(credits.balance,996);
+    assert.ok(Array.isArray(credits.transactions));
+    console.log("PASS AWS SQL read DTO / public summary visibility / credits / denied member sessions");
+  } finally {
+    await authClient.end();
+  }
+  console.log("PASS legacy UUID/google-sub import / duplicate guard / idempotency / rollback / unlinked account review");
+
 
 
 } finally {

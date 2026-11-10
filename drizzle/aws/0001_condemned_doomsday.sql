@@ -1,0 +1,1 @@
+CREATE UNIQUE INDEX "vote_auth_google_provider_subject_uq" ON "vote_auth"."account" USING btree ("provider_id","account_id");

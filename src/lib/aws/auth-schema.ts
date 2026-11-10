@@ -1,6 +1,7 @@
 import {
   boolean,
   index,
+  uniqueIndex,
   pgSchema,
   text,
   timestamp,
@@ -49,7 +50,10 @@ export const account = ns.table("account", {
   password: text("password"),
   createdAt: stamp("created_at").notNull().defaultNow(),
   updatedAt: stamp("updated_at").notNull().defaultNow(),
-}, (t) => [index("vote_auth_account_user_idx").on(t.userId)]);
+}, (t) => [
+  index("vote_auth_account_user_idx").on(t.userId),
+  uniqueIndex("vote_auth_google_provider_subject_uq").on(t.providerId, t.accountId),
+]);
 
 export const verification = ns.table("verification", {
   id: uuid("id").primaryKey().defaultRandom(),
