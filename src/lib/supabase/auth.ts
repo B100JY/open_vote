@@ -1,4 +1,5 @@
 import { canAdministrate, canCreateElection } from "@/lib/admin-role";
+import { getAwsBackendMode } from "@/lib/aws/backend-mode";
 import type { User } from "@supabase/supabase-js";
 import { getServiceSupabase } from "@/lib/supabase/server";
 import { getMemberByAuthId, type Member } from "@/lib/standalone-members";
@@ -12,6 +13,8 @@ export type CreatorAuth =
   | { ok: false; status: number; error: string; message: string };
 
 export async function getRequestUser(request: Request): Promise<RequestUser | null> {
+  // AWS 리허설에서는 Supabase Bearer를 다른 사용자 인증으로 받아들이지 않는다.
+  if (getAwsBackendMode() !== "legacy") return null;
   const match = (request.headers.get("authorization") ?? "").match(/^Bearer\s+(.+)$/i);
   if (!match?.[1]) return null;
   const token = match[1].trim();

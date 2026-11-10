@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { createClient } from "@supabase/supabase-js";
 import { getServiceDbSupabase, getServiceSupabase } from "@/lib/supabase/server";
+import { getAwsBackendMode } from "@/lib/aws/backend-mode";
 
 export type OpenVoteRole = "pending" | "creator" | "admin" | "suspended";
 export type Member = {
@@ -16,7 +17,9 @@ export type Member = {
 export { normalizeSignupEmail } from "@/lib/member-fields";
 
 export async function getMemberByAuthId(authUserId: string): Promise<Member | null> {
-  if (process.env.VOTE_AWS_DATA_PREVIEW === "true") {
+  const mode = getAwsBackendMode();
+  if (mode === "misconfigured") throw new Error("AWS_BACKEND_FLAGS_INCONSISTENT");
+  if (mode === "aws") {
     const [{ getAwsPool }, { readAwsMemberByAuthId }] = await Promise.all([
       import("@/lib/aws/db"), import("@/lib/aws/read-model"),
     ]);

@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { getAwsBackendMode } from "@/lib/aws/backend-mode";
 import { jsonError } from "@/lib/api-response";
 import { getServiceDbSupabase } from "@/lib/supabase/server";
 import { getAwsPool } from "@/lib/aws/db";
@@ -9,7 +10,9 @@ export const dynamic = "force-dynamic";
 
 export async function GET() {
   try {
-    const awsPreview = process.env.VOTE_AWS_DATA_PREVIEW === "true";
+    const mode = getAwsBackendMode();
+    if (mode === "misconfigured") return jsonError("인증 전환 설정을 확인할 수 없습니다.", 503);
+    const awsPreview = mode === "aws";
     const supabase = awsPreview ? null : getServiceDbSupabase();
     const now = Date.now();
     const elections: { id: string; name: string; ends_at: string | null; starts_at: string | null; auth_mode: string | null; status: string; content_restricted: boolean }[] = [];

@@ -2,32 +2,39 @@ import { NextResponse } from "next/server";
 import { jsonError } from "@/lib/api-response";
 import { requireVoteCreator } from "@/lib/supabase/auth";
 import { getServiceSupabase } from "@/lib/supabase/server";
+import { getAwsBackendMode } from "@/lib/aws/backend-mode";
+import { getAwsRequestMember } from "@/lib/aws/request-member";
 import { getAwsPool } from "@/lib/aws/db";
 import { readAwsCredits } from "@/lib/aws/read-model";
 import { getCreditPerVoter, getSmsPrices } from "@/lib/billing";
 
 export const dynamic = "force-dynamic";
 
-/** 로그인한 투표 생성자의 포인트 잔액과 최근 거래 내역 */
+/** 기존 응답 JSON 계약을 유지하면서 backend별 인증·조회 경로를 완전히 분리한다. */
 export async function GET(request: Request) {
   try {
-    const auth = await requireVoteCreator(request);
-    if (!auth.ok) {
-      return jsonError(auth.message, auth.status, auth.error);
+    const mode = getAwsBackendMode();
+    if (mode === "misconfigured") return jsonError("인증 전환 설정을 확인할 수 없습니다.", 503);
+
+    if (mode === "aws") {
+      const member = await getAwsRequestMember(request);
+      if (!member) return jsonError("모아이투표 로그인이 필요합니다.", 401, "unauthorized");
+      const data = await readAwsCredits(getAwsPool(), member.authUserId);
+      return NextResponse.json({
+        balance: data.balance,
+        unitPrice: getCreditPerVoter(),
+        smsPrices: getSmsPrices(),
+        isAdmin: member.member.role === "admin",
+        transactions: data.transactions,
+      }, { headers: { "Cache-Control": "private, no-store" } });
     }
 
+    const auth = await requireVoteCreator(request);
+    if (!auth.ok) return jsonError(auth.message, auth.status, auth.error);
     const userId = auth.user.user.id;
-    const awsPreview = process.env.VOTE_AWS_DATA_PREVIEW === "true";
-    let balance: number;
-    let transactions: Awaited<ReturnType<typeof readAwsCredits>>["transactions"] | null = null;
-    if (awsPreview) {
-      const data = await readAwsCredits(getAwsPool(), userId);
-      balance = data.balance;
-      transactions = data.transactions;
-    } else {
-      const supabase = getServiceSupabase();
-      const [{ data: account }, { data: history, error: txError }] =
-        await Promise.all([
+    const supabase = getServiceSupabase();
+    const [{ data: account }, { data: history, error: txError }] =
+      await Promise.all([
         supabase
           .from("credit_accounts")
           .select("balance, updated_at")
@@ -41,24 +48,15 @@ export async function GET(request: Request) {
           .limit(50),
       ]);
 
-      if (txError) {
-        return jsonError("포인트 내역을 불러오지 못했습니다.", 500, txError.message);
-      }
-      balance = account?.balance ?? 0;
-      transactions = history ?? [];
-    }
-
+    if (txError) return jsonError("포인트 내역을 불러오지 못했습니다.", 500, txError.message);
     return NextResponse.json({
-      balance,
+      balance: account?.balance ?? 0,
       unitPrice: getCreditPerVoter(),
       smsPrices: getSmsPrices(),
       isAdmin: auth.isAdmin,
-      transactions: transactions ?? [],
-    },{headers:{"Cache-Control":"private, no-store"}});
-  } catch (error) {
-    return jsonError(
-      error instanceof Error ? error.message : "포인트 정보를 불러오지 못했습니다.",
-      500,
-    );
+      transactions: history ?? [],
+    }, { headers: { "Cache-Control": "private, no-store" } });
+  } catch {
+    return jsonError("포인트 정보를 불러오지 못했습니다.", 500);
   }
 }

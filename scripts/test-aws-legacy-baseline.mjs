@@ -249,6 +249,59 @@ try {
     assert.equal(credits.balance,996);
     assert.ok(Array.isArray(credits.transactions));
     console.log("PASS AWS SQL read DTO / public summary visibility / credits / denied member sessions");
+
+    // Better Auth가 자체 서명한 쿠키만 DB 세션으로 인식하는지 실제 라이브러리로 검사.
+    const { betterAuth } = await import("better-auth");
+    const { drizzleAdapter } = await import("@better-auth/drizzle-adapter");
+    const { drizzle } = await import("drizzle-orm/node-postgres");
+    const { serializeSignedCookie } = await import("better-call");
+    const authSchema = await import("../src/lib/aws/auth-schema.ts");
+    const pool = new (await import("pg")).Pool({
+      host: "127.0.0.1", port: Number(port), user: "postgres", database: "postgres",
+    });
+    try {
+      const secret = "synthetic-local-only-session-secret-32-chars";
+      const authInstance = betterAuth({
+        baseURL: "http://127.0.0.1:3100",
+        secret,
+        database: drizzleAdapter(drizzle(pool, { schema: authSchema }), {
+          provider: "pg", schemaName: "vote_auth", schema: authSchema,
+        }),
+        advanced: { database: { generateId: "uuid" } },
+        emailAndPassword: { enabled: false },
+        socialProviders: {
+          google: { clientId: "test-only", clientSecret: "test-only", disableSignUp: true },
+        },
+      });
+      const token = "synthetic-opaque-session-token-01";
+      sql(`INSERT INTO vote_auth.session(id,user_id,token,expires_at)
+        VALUES(gen_random_uuid(),'${memberOne}','${token}',now()+interval '1 hour');`);
+      const signedCookie = await serializeSignedCookie("better-auth.session_token",token,secret,{
+        httpOnly: true, path: "/",
+      });
+      const cookieValue = signedCookie.split(";")[0];
+      const valid = await authInstance.api.getSession({
+        headers: new Headers({cookie: cookieValue}),
+      });
+      assert.equal(valid?.user.id,memberOne);
+      assert.equal(valid?.session.userId,memberOne);
+      const missing = await authInstance.api.getSession({
+        headers: new Headers({"authorization": "Bearer synthetic-invalid"}),
+      });
+      assert.equal(missing,null);
+      const tampered = await authInstance.api.getSession({
+        headers: new Headers({cookie: cookieValue+"corrupted"}),
+      });
+      assert.equal(tampered,null);
+      sql(`DELETE FROM vote_auth.session WHERE token='${token}';`);
+      const revoked = await authInstance.api.getSession({
+        headers: new Headers({cookie: cookieValue}),
+      });
+      assert.equal(revoked,null);
+      console.log("PASS Better Auth signed cookie / session DB lookup / tamper / bearer rejection / revoked session");
+    } finally {
+      await pool.end();
+    }
   } finally {
     await authClient.end();
   }

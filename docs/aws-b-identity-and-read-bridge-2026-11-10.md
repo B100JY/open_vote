@@ -1,5 +1,7 @@
 # 모아이투표 AWS B단계 — 회원 인증 이관 및 첫 데이터 조회 브리지
 
+> **2026-11-10 후속 변경:** `VOTE_AWS_DATA_PREVIEW` 단독 활성은 이제 금지된다. `VOTE_AWS_AUTH_PREVIEW=true`와 함께 켜야 새 인증·데이터를 사용하며, 한쪽만 켜면 실패 처리한다. 실제 최신 사양은 [서버 세션·권한 브리지](aws-b-session-guard-2026-11-10.md)를 참고한다.
+
 작성 2026-11-10 · 브랜치 `feat/aws-independence-20261109`
 
 ## 원칙

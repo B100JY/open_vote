@@ -69,7 +69,7 @@ test("새 API는 AWS 데이터 미리보기 flag가 없으면 기존 동작을 �
     "src/app/api/auth/me/route.ts",
     "src/lib/standalone-members.ts",
   ]) {
-    assert.match(read(file), /VOTE_AWS_DATA_PREVIEW/);
+    assert.match(read(file), /getAwsBackendMode/);
   }
   const auth = read("src/lib/aws/auth.ts");
   assert.match(auth, /canCreateAwsMemberSession/);

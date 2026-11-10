@@ -7,7 +7,7 @@ const read = (relative: string) => readFileSync(join(process.cwd(), relative), "
 
 test("AWS 스테이징 인증은 기본 비활성이고 기존 로그인과 분리된다", () => {
   const route = read("src/app/api/aws-auth/[...all]/route.ts");
-  const guard = route.indexOf('process.env.VOTE_AWS_AUTH_PREVIEW !== "true"');
+  const guard = route.indexOf('getAwsBackendMode() !== "aws"');
   const load = route.indexOf('import("@/lib/aws/auth")');
   assert.ok(guard >= 0 && load > guard, "미승인 환경에서 AWS Auth 초기화 금지");
   assert.match(route, /status: 404/);

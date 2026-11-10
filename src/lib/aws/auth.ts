@@ -2,6 +2,7 @@ import "server-only";
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "@better-auth/drizzle-adapter";
 import { getAwsDb, getAwsPool } from "./db";
+import { getAwsBackendMode } from "./backend-mode";
 import { canCreateAwsMemberSession } from "./authorization";
 import * as schema from "./auth-schema";
 
@@ -11,7 +12,7 @@ let instance: ReturnType<typeof createAwsAuth> | undefined;
  * 외부 가입은 막고, 먼저 기존 회원 UUID와 Google sub를 안전하게 연결해야 한다.
  */
 function createAwsAuth() {
-  if (process.env.VOTE_AWS_AUTH_PREVIEW !== "true") {
+  if (getAwsBackendMode() !== "aws") {
     throw new Error("AWS_AUTH_PREVIEW_DISABLED");
   }
   const clientId = process.env.GOOGLE_OAUTH_CLIENT_ID;
