@@ -1,10 +1,15 @@
 import { NextResponse } from "next/server";
 import { jsonError } from "@/lib/api-response";
-import { canManageElection, getRequestMember, requireVoteCreator } from "@/lib/supabase/auth";
+import { canManageElection, getRequestMember } from "@/lib/supabase/auth";
 import { getServiceSupabase } from "@/lib/supabase/server";
 import type { ElectionStatus } from "@/lib/types";
 import { normalizeElection } from "@/lib/utils";
 import { canViewElection, canViewPrivateElection, grantElectionView, electionForViewer } from "@/lib/election-view-access";
+import { getAwsBackendMode } from "@/lib/aws/backend-mode";
+import { requireElectionActor } from "@/lib/aws/election-authority";
+import { getAwsRequestMember } from "@/lib/aws/request-member";
+import { ELECTION_UUID, readAwsElectionDetail, updateAwsElectionStatus } from "@/lib/aws/election-store";
+import { awsCanViewContent, awsCanViewPrivate } from "@/lib/aws/election-visibility";
 
 export const dynamic = "force-dynamic";
 
@@ -16,6 +21,43 @@ export async function GET(
 ) {
   try {
     const { id } = await context.params;
+    const mode = getAwsBackendMode();
+    if (mode === "misconfigured") return jsonError("인증 설정을 확인할 수 없습니다.", 503);
+    if (mode === "aws") {
+      if (!ELECTION_UUID.test(id)) return jsonError("선거 정보를 찾을 수 없습니다.", 404);
+      const detail = await readAwsElectionDetail(id);
+      if (!detail) return jsonError("선거 정보를 찾을 수 없습니다.", 404);
+      const e = detail.election;
+      const actorMember = request.headers.has("cookie") ? await getAwsRequestMember(request) : null;
+      const actor = actorMember
+        ? { userId: actorMember.authUserId, isAdmin: actorMember.member.role === "admin" } : null;
+      const policy = {
+        id,
+        created_by: typeof e.created_by === "string" ? e.created_by : null,
+        content_restricted: e.content_restricted !== false,
+      };
+      if (e.trashed_at || !["active", "closed"].includes(String(e.status))) {
+        if (!actor || !(actor.isAdmin || actor.userId === policy.created_by)) {
+          return jsonError("선거 정보를 찾을 수 없습니다.", 404);
+        }
+      }
+      if (!awsCanViewContent(request, policy, actor)) {
+        return NextResponse.json({ restricted: true, election: {
+          id, name: e.name, content_restricted: true,
+          auth_mode: ["sms_token","email_link","member_session"].includes(String(e.auth_mode))
+            ? e.auth_mode : null,
+        } }, { headers: { "Cache-Control": "private, no-store" } });
+      }
+      const privateAccess = awsCanViewPrivate(request, policy, actor);
+      const election = normalizeElection(privateAccess || e.description_public === true
+        ? e : { ...e, description: null });
+      const response = NextResponse.json({
+        can_verify: e.description_public === true || privateAccess,
+        election,
+        cast_count: detail.castCount, voter_count: detail.voterCount,
+      }, { headers: { "Cache-Control": "private, no-store" } });
+      return privateAccess ? grantElectionView(response, id) : response;
+    }
     const supabase = getServiceSupabase();
     await supabase.rpc("close_expired_elections");
     const { data, error } = await supabase
@@ -55,7 +97,7 @@ export async function GET(
     return privateAccess ? grantElectionView(response, id) : response;
   } catch (error) {
     return jsonError(
-      error instanceof Error ? error.message : "선거 정보를 불러오지 못했습니다.",
+      getAwsBackendMode() === "aws" ? "선거 정보를 불러오지 못했습니다." : error instanceof Error ? error.message : "선거 정보를 불러오지 못했습니다.",
       500,
     );
   }
@@ -66,7 +108,7 @@ export async function PATCH(
   context: { params: Promise<{ id: string }> },
 ) {
   try {
-    const auth = await requireVoteCreator(request);
+    const auth = await requireElectionActor(request, { mutation: true });
     if (!auth.ok) {
       return jsonError(auth.message, auth.status, auth.error);
     }
@@ -80,6 +122,13 @@ export async function PATCH(
     }
 
     const status = statusValue as ElectionStatus;
+    const mode = getAwsBackendMode();
+    if (mode === "aws") {
+      if (!ELECTION_UUID.test(id)) return jsonError("선거 정보를 찾을 수 없습니다.", 404);
+      const changed = await updateAwsElectionStatus(id, { userId: auth.userId, isAdmin: auth.isAdmin }, status);
+      if (!changed.ok) return jsonError(changed.message, changed.status, changed.code);
+      return NextResponse.json({ election: normalizeElection(changed.election) });
+    }
     const supabase = getServiceSupabase();
 
     // 관리자는 모든 선거를, 투표 생성자는 자신이 만든 선거만 변경할 수 있습니다.
@@ -93,7 +142,7 @@ export async function PATCH(
       return jsonError("선거 정보를 찾을 수 없습니다.", 404, existingError?.message);
     }
 
-    if (!canManageElection(auth, existing.created_by)) {
+    if (!auth.isAdmin && auth.userId !== existing.created_by) {
       return jsonError("이 선거를 변경할 권한이 없습니다.", 403, "forbidden");
     }
 
@@ -118,7 +167,7 @@ export async function PATCH(
       election_id: id,
       details: {
         status,
-        actor: auth.user.user.id,
+        actor: auth.userId,
         changed_at: new Date().toISOString(),
       },
     });
@@ -126,7 +175,7 @@ export async function PATCH(
     return NextResponse.json({ election: normalizeElection(data) });
   } catch (error) {
     return jsonError(
-      error instanceof Error ? error.message : "선거 상태를 변경하지 못했습니다.",
+      getAwsBackendMode() === "aws" ? "선거 상태를 변경하지 못했습니다." : error instanceof Error ? error.message : "선거 상태를 변경하지 못했습니다.",
       500,
     );
   }

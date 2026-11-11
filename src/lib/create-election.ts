@@ -16,6 +16,7 @@ export type CreateElectionInput = {
   organizationName?: string;
   descriptionPublic?: boolean;
   contentRestricted?: boolean;
+  smsTitle?: string | null;
   audit?: boolean;
   smsRequired?: boolean;
   creatorId: string;
@@ -128,6 +129,15 @@ export async function createBilledElection(
 
   // 문자 발송 시점에 예약·차감한다. 생성은 잔액이 없어도 가능하다.
   const unitPrice = 0;
+  const { getAwsBackendMode } = await import("./aws/backend-mode");
+  const backendMode = getAwsBackendMode();
+  if (backendMode === "misconfigured") {
+    return { ok: false, status: 503, error: "auth_mode_invalid", message: "인증 설정을 확인할 수 없습니다." };
+  }
+  if (backendMode === "aws") {
+    const { createElectionAws } = await import("./aws/election-store");
+    return createElectionAws(input);
+  }
   const supabase = getServiceSupabase();
 
   if (input.smsRequired && (process.env.MOAI_OTP_SEND_ENABLED !== "true" || !process.env.MOAI_OTP_TEMPLATE)) return { ok: false, status: 503, error: "otp_not_configured", message: "문자 인증 발송이 준비되지 않아 과금 전에 중단했습니다." };

@@ -16,6 +16,7 @@
     "test:audit-db": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/test-native-audit-db.mjs",
     "test:aws-auth-db": "node scripts/test-aws-auth-db.mjs",
     "test:aws-legacy-db": "node scripts/test-aws-legacy-baseline.mjs",
+    "test:aws-election-api": "node scripts/test-aws-election-routes.mjs",
     "aws:generate": "drizzle-kit generate --config drizzle.aws.config.ts"
   },
   "dependencies": {

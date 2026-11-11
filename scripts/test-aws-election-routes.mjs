@@ -1,0 +1,257 @@
+// AWS independent election API end-to-end test: local disposable PostgreSQL 17 and local Next dev.
+// Never connects to Supabase, AWS, SMS provider or real OAuth.
+import assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
+import { spawn, execFileSync } from "node:child_process";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { serializeSignedCookie } from "better-call";
+
+const root = await mkdtemp(join(tmpdir(), "moai-aws-routes-"));
+const bin = process.env.PG_TEST_BIN ?? "C:/Program Files/PostgreSQL/17/bin";
+const exe = (name) => join(bin, name + (process.platform === "win32" ? ".exe" : ""));
+const uuidCreator = "11111111-1111-4111-8111-111111111111";
+const uuidOther = "22222222-2222-4222-8222-222222222222";
+const memberCreator = "33333333-3333-4333-8333-333333333333";
+const memberOther = "44444444-4444-4444-8444-444444444444";
+const secret = "local-synthetic-aws-election-session-only-secret";
+const port = () => new Promise((resolve, reject) => {
+  const server = createServer();
+  server.once("error", reject);
+  server.listen(0, "127.0.0.1", () => {
+    const value = server.address().port;
+    server.close(() => resolve(value));
+  });
+});
+const [pgPort, appPort] = await Promise.all([port(), port()]);
+const args = ["-X", "-h", "127.0.0.1", "-p", String(pgPort), "-U", "postgres",
+  "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-qAt"];
+function sql(query) {
+  return execFileSync(exe("psql"),args,{
+    input: query, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"],
+    maxBuffer: 16*1024*1024,
+  }).trim();
+}
+async function initDb() {
+  execFileSync(exe("initdb"),["-D",join(root,"db"),"-U","postgres",
+    "--auth=trust","--encoding=UTF8","--locale=C"],{stdio:"pipe"});
+  execFileSync(exe("pg_ctl"),["-D",join(root,"db"),"-l",join(root,"postgres.log"),
+    "-o",`-p ${pgPort} -h 127.0.0.1`,"-w","start"],{stdio:"ignore"});
+  sql("CREATE ROLE open_vote_app NOLOGIN; CREATE ROLE open_vote_migrate NOLOGIN;");
+  for(const file of [
+    "drizzle/aws/0000_jazzy_lorna_dane.sql","drizzle/aws/0001_condemned_doomsday.sql",
+    "drizzle/aws/runtime-grants.sql",
+    ...["00_bootstrap.sql","01_tables.sql","02_constraints.sql","03_indexes.sql",
+      ...Array.from({length:9},(_,i)=>`04_functions_${String(i+1).padStart(2,"0")}.sql`),
+      "04_functions_security.sql","05_triggers.sql","06_runtime_privileges.sql",
+      "07_operational_defaults.sql"].map(x=>"db/aws-baseline/"+x),
+  ]) sql(await readFile(file,"utf8"));
+  const people = [
+    [uuidCreator, memberCreator, "one@example.invalid","creator","google-sub-fixture-001", "local-opaque-session-001"],
+    [uuidOther, memberOther, "two@example.invalid","creator","google-sub-fixture-002", "local-opaque-session-002"],
+  ];
+  for(const [id,mid,email,role,sub,token] of people){
+    sql(`INSERT INTO vote_auth."user"(id,name,email,email_verified)
+         VALUES ('${id}','합성 회원','${email}',true);
+       INSERT INTO vote_auth.account(id,account_id,provider_id,user_id)
+         VALUES (gen_random_uuid(),'${sub}','google','${id}');
+       INSERT INTO app_open_vote.members(id,auth_user_id,email,display_name,role,email_verified)
+         VALUES ('${mid}','${id}','${email}','합성 회원','${role}',true);
+       INSERT INTO vote_auth.session(id,user_id,token,expires_at)
+         VALUES (gen_random_uuid(),'${id}','${token}', now()+interval '4 hours');
+       INSERT INTO app_open_vote.credit_accounts(user_id,balance)
+         VALUES ('${id}',1000);`);
+  }
+}
+let dbStarted = false, next;
+let output = "";
+const capture = (stream) => stream?.on("data",(chunk)=>{
+  output=(output+chunk.toString("utf8")).slice(-5000);
+});
+try {
+  await initDb();
+  dbStarted=true;
+  const env=Object.fromEntries(
+    Object.entries(process.env).filter(([k])=>
+      /^(PATH|Path|SYSTEMROOT|SystemRoot|TEMP|TMP|COMSPEC|ComSpec|USERPROFILE|LOCALAPPDATA|APPDATA|HOMEDRIVE|HOMEPATH)$/i.test(k)),
+  );
+  const ephemeralAuditKey = generateKeyPairSync("ec", { namedCurve: "prime256v1" })
+    .privateKey.export({ format: "jwk" });
+  Object.assign(env,{
+    NODE_ENV:"development",NEXT_TELEMETRY_DISABLED:"1",
+    VOTE_AWS_AUTH_PREVIEW:"true",VOTE_AWS_DATA_PREVIEW:"true",
+    VOTE_DB_SSL_VERIFY:"false",
+    DATABASE_URL:`postgres://postgres@127.0.0.1:${pgPort}/postgres`,
+    BETTER_AUTH_URL:`http://127.0.0.1:${appPort}`,
+    BETTER_AUTH_SECRET:secret,
+    MOAI_AUDIT_PRIVATE_JWK:JSON.stringify(ephemeralAuditKey),
+    OPENVOTE_CODE_PEPPER:"local-only-voter-view-pepper-1234567890",
+    GOOGLE_OAUTH_CLIENT_ID:"local-only-google-client-id",
+    GOOGLE_OAUTH_CLIENT_SECRET:"local-only-google-client-secret",
+  });
+  next=spawn(process.execPath,["node_modules/next/dist/bin/next","dev","--hostname","127.0.0.1","--port",String(appPort)],{
+    cwd:process.cwd(), env, stdio:["ignore","pipe","pipe"],windowsHide:true,
+  });
+  capture(next.stdout);capture(next.stderr);
+  const origin=`http://127.0.0.1:${appPort}`;
+  async function request(path, opts={}) {
+    const response=await fetch(origin+path,{signal:AbortSignal.timeout(12000),...opts});
+    const raw=await response.text();
+    let body;try {body=JSON.parse(raw);}catch {body={raw:raw.slice(0,120)};}
+    return {status:response.status,body};
+  }
+  let ready=false;
+  for(let i=0;i<80;i++){
+    if(next.exitCode!==null)break;
+    try{
+      const {status,body}=await request("/api/auth/provider");
+      if(status===200&&body.mode==="aws"){ready=true;break;}
+    }catch{}
+    await new Promise(r=>setTimeout(r,500));
+  }
+  assert.ok(ready, "local Next server unavailable: "+output.slice(-1800));
+  const cookie=async (token)=> (await serializeSignedCookie(
+    "better-auth.session_token",token,secret,{httpOnly:true,path:"/"}
+  )).split(";")[0];
+  const creatorCookie=await cookie("local-opaque-session-001");
+  const otherCookie=await cookie("local-opaque-session-002");
+  const hdr=(cookieValue, mutation=false)=>({
+    ...(cookieValue?{Cookie:cookieValue}:{}),
+    ...(mutation?{Origin:origin,"Content-Type":"application/json"}:{}),
+  });
+  const now=Date.now();
+  const createBody={
+    name:"합성 테스트 선거",description:"비공개 시험",
+    candidates:[{id:"a",name:"찬성"},{id:"b",name:"반대"}],
+    voters:[{phone:"01012340001",name:"가상 A"},{phone:"01012340002",name:"가상 B"}],
+    startsAt:new Date(now-5000).toISOString(),
+    endsAt:new Date(now+3600_000).toISOString(),
+    contentRestricted:true,enableAudit:false,descriptionPublic:false,
+  };
+  const create=()=>request("/api/elections",{method:"POST",headers:hdr(creatorCookie,true),
+    body:JSON.stringify(createBody)});
+  let r=await request("/api/elections",{method:"POST",headers:hdr(undefined,true),body:JSON.stringify(createBody)});
+  assert.equal(r.status,401,JSON.stringify(r.body));
+  r=await request("/api/elections",{method:"POST",headers:{
+    ...hdr(creatorCookie,true),Origin:"https://unrelated.example"},body:JSON.stringify(createBody)});
+  assert.equal(r.status,403,JSON.stringify(r.body));
+  const created=await create();
+  assert.equal(created.status,200,JSON.stringify(created.body));
+  assert.equal(created.body.voters.length,2);
+  assert.equal(created.body.billing.cost,0);
+  const eid=created.body.election.id;
+  assert.match(eid,/^[0-9a-f-]{36}$/i);
+  assert.equal(sql(`SELECT count(*) FROM app_open_vote.elections WHERE id='${eid}'`),"1");
+  assert.equal(sql(`SELECT count(*) FROM app_open_vote.audit_logs WHERE election_id='${eid}' AND event_type='voter_registry_created'`),"1");
+  const owned=await request("/api/elections?scope=mine",{headers:hdr(creatorCookie)});
+  assert.equal(owned.status,200,JSON.stringify(owned.body));
+  assert.ok(owned.body.elections.some(e=>e.id===eid));
+  const notOwned=await request("/api/elections?scope=mine",{headers:hdr(otherCookie)});
+  assert.equal(notOwned.status,200);
+  assert.ok(!notOwned.body.elections.some(e=>e.id===eid));
+  // 새 선거는 준비중(draft)이므로 소유자가 직접 시작한 뒤에만 공개 목록에 등장한다.
+  const activated=await request(`/api/elections/${eid}`,{method:"PATCH",
+    headers:hdr(creatorCookie,true),body:JSON.stringify({status:"active"})});
+  assert.equal(activated.status,200,JSON.stringify(activated.body));
+  const publicList=await request("/api/elections?visibility=public");
+  assert.equal(publicList.status,200,JSON.stringify(publicList.body));
+  assert.ok(publicList.body.elections.some(e=>e.id===eid && e.restricted === true &&
+    !("description" in e) && !("candidates" in e)));
+  const privateDetail=await request(`/api/elections/${eid}`);
+  assert.equal(privateDetail.status,200,JSON.stringify(privateDetail.body));
+  assert.equal(privateDetail.body.restricted,true);
+  assert.ok(!("candidates" in privateDetail.body.election));
+  const ownerDetail=await request(`/api/elections/${eid}`,{headers:hdr(creatorCookie)});
+  assert.equal(ownerDetail.status,200,JSON.stringify(ownerDetail.body));
+  assert.equal(ownerDetail.body.election.id,eid);
+  assert.equal(ownerDetail.body.voter_count,2);
+  assert.equal(ownerDetail.body.cast_count,0);
+  assert.equal(ownerDetail.body.can_verify,true);
+  const allDenied=await request("/api/elections?scope=all",{headers:hdr(creatorCookie)});
+  assert.equal(allDenied.status,403,JSON.stringify(allDenied.body));
+  const anonymousRoster=await request(`/api/elections/${eid}/participants`);
+  assert.equal(anonymousRoster.status,401,JSON.stringify(anonymousRoster.body));
+
+  const noOwner=await request(`/api/elections/${eid}/participants`,{headers:hdr(otherCookie)});
+  assert.equal(noOwner.status,403,JSON.stringify(noOwner.body));
+  const roster=await request(`/api/elections/${eid}/participants`,{headers:hdr(creatorCookie)});
+  assert.equal(roster.status,200,JSON.stringify(roster.body));
+  assert.equal(roster.body.voters.length,2);
+  assert.ok(roster.body.voters.every(v=>!("token_hash" in v) && !("code_hash" in v)));
+  let patch=await request(`/api/elections/${eid}`,{method:"PATCH",
+    headers:hdr(otherCookie,true),body:JSON.stringify({status:"closed"})});
+  assert.equal(patch.status,403,JSON.stringify(patch.body));
+  patch=await request(`/api/elections/${eid}`,{method:"PATCH",
+    headers:hdr(creatorCookie,true),body:JSON.stringify({status:"closed"})});
+  assert.equal(patch.status,200,JSON.stringify(patch.body));
+  patch=await request(`/api/elections/${eid}`,{method:"PATCH",
+    headers:hdr(creatorCookie,true),body:JSON.stringify({status:"active"})});
+  assert.equal(patch.status,409,JSON.stringify(patch.body));
+  assert.equal(sql(`SELECT status FROM app_open_vote.elections WHERE id='${eid}'`),"closed");
+  assert.equal(sql(`SELECT count(*) FROM app_open_vote.audit_logs
+    WHERE election_id='${eid}' AND event_type='election_status_changed'`),"2");
+  const lifecycle=await request(`/api/elections/${eid}/lifecycle`,{method:"POST",
+    headers:hdr(otherCookie,true),body:JSON.stringify({action:"trash"})});
+  assert.equal(lifecycle.status,403,JSON.stringify(lifecycle.body));
+  const ownLifecycle=await request(`/api/elections/${eid}/lifecycle`,{method:"POST",
+    headers:hdr(creatorCookie,true),body:JSON.stringify({action:"home_visibility",days:14})});
+  assert.equal(ownLifecycle.status,200,JSON.stringify(ownLifecycle.body));
+  assert.equal(sql(`SELECT home_closed_days FROM app_open_vote.elections WHERE id='${eid}'`),"14");
+  const invalidLifecycle=await request(`/api/elections/${eid}/lifecycle`,{method:"POST",
+    headers:hdr(creatorCookie,true),body:JSON.stringify({action:"home_visibility",days:999})});
+  assert.equal(invalidLifecycle.status,400,JSON.stringify(invalidLifecycle.body));
+  const trashed=await request(`/api/elections/${eid}/lifecycle`,{method:"POST",
+    headers:hdr(creatorCookie,true),body:JSON.stringify({action:"trash"})});
+  assert.equal(trashed.status,200,JSON.stringify(trashed.body));
+  const trashList=await request("/api/elections?scope=mine&trash=1",{headers:hdr(creatorCookie)});
+  assert.equal(trashList.status,200,JSON.stringify(trashList.body));
+  assert.ok(trashList.body.elections.some(e=>e.id===eid));
+  const restored=await request(`/api/elections/${eid}/lifecycle`,{method:"POST",
+    headers:hdr(creatorCookie,true),body:JSON.stringify({action:"restore"})});
+  assert.equal(restored.status,200,JSON.stringify(restored.body));
+  assert.equal(sql(`SELECT status FROM app_open_vote.elections WHERE id='${eid}'`),"closed");
+  // 감사 선거도 현재 운영 RPC와 동일하게 원자 생성되는지 시험 (합성 서명키만 사용).
+  const auditCreated=await request("/api/elections",{method:"POST",
+    headers:hdr(creatorCookie,true),
+    body:JSON.stringify({ ...createBody, name:"합성 감사 선거",
+      voters:[{phone:"01012340003",name:"가상 감사"}],enableAudit:true }),
+  });
+  assert.equal(auditCreated.status,200,JSON.stringify(auditCreated.body));
+  const auditId=auditCreated.body.election.id;
+  assert.equal(auditCreated.body.election.audit_version,1);
+  assert.equal(sql(`SELECT count(*) FROM app_open_vote.audit_elections WHERE election_id='${auditId}'`),"1");
+  assert.equal(sql(`SELECT count(*) FROM app_open_vote.audit_logs WHERE election_id='${auditId}'
+    AND event_type='voter_registry_created'`),"1");
+
+  // 권한 변경은 캐시/쿠키만 믿지 않고 최신 DB 회원 역할로 판정한다.
+  sql(`UPDATE app_open_vote.members SET role='admin' WHERE auth_user_id='${uuidOther}'`);
+  const allAllowed=await request("/api/elections?scope=all",{headers:hdr(otherCookie)});
+  assert.equal(allAllowed.status,200,JSON.stringify(allAllowed.body));
+  assert.ok(allAllowed.body.elections.some(e=>e.id===auditId));
+  const adminRoster=await request(`/api/elections/${auditId}/participants`,{headers:hdr(otherCookie)});
+  assert.equal(adminRoster.status,200,JSON.stringify(adminRoster.body));
+  sql(`UPDATE app_open_vote.members SET role='suspended' WHERE auth_user_id='${uuidOther}'`);
+  const revoked=await request(`/api/elections/${auditId}/participants`,{headers:hdr(otherCookie)});
+  assert.equal(revoked.status,401,JSON.stringify(revoked.body));
+
+  console.log("PASS local Next AWS cookies + election create/list/roster/status/lifecycle + role/CSRF/private visibility");
+} catch(error) {
+  console.error(String(error?.stack??error).slice(0,2500));
+  console.error("NEXT LOG TAIL",output.slice(-2000));
+  process.exitCode=1;
+} finally {
+  if(next && next.exitCode===null){
+    try {
+      if(process.platform==="win32"){
+        execFileSync("taskkill",["/PID",String(next.pid),"/T","/F"],{stdio:"ignore"});
+      }else{next.kill("SIGTERM");}
+    }catch {next.kill();}
+  }
+  if(dbStarted){
+    try{execFileSync(exe("pg_ctl"),["-D",join(root,"db"),"-m","immediate","-w","stop"],{stdio:"ignore"});}
+    catch{console.warn("temp database cleanup failed");}
+  }
+  await rm(root,{recursive:true,force:true});
+}

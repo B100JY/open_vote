@@ -11,6 +11,11 @@ import { checkSmsTitle } from "@/lib/sms-title";
 import { normalizeElection } from "@/lib/utils";
 import { electionPeriodError } from "@/lib/election-period";
 import { canViewElection } from "@/lib/election-view-access";
+import { getAwsBackendMode } from "@/lib/aws/backend-mode";
+import { requireElectionActor } from "@/lib/aws/election-authority";
+import { getAwsRequestMember } from "@/lib/aws/request-member";
+import { listAwsElectionRows } from "@/lib/aws/election-store";
+import { awsCanViewContent, awsCanViewPrivate } from "@/lib/aws/election-visibility";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -25,6 +30,35 @@ export async function GET(request: Request) {
     // 구버전 관리 화면도 인증 헤더가 있으면 본인 목록으로 제한한다.
     const scope = searchParams.get("scope") ?? (searchParams.get("visibility") === "public" ? "public" : request.headers.has("authorization") ? "mine" : "public");
     if (!["public", "mine", "all"].includes(scope)) return jsonError("목록 범위를 확인해주세요.",400);
+    const mode = getAwsBackendMode();
+    if (mode === "misconfigured") return jsonError("인증 설정을 확인할 수 없습니다.", 503);
+    if (mode === "aws") {
+      const trash = searchParams.get("trash") === "1";
+      if (trash && scope === "public") return jsonError("로그인이 필요합니다.", 401);
+      const member = scope === "public"
+        ? (request.headers.has("cookie") ? await getAwsRequestMember(request) : null)
+        : null;
+      const authorized = scope === "public" ? null : await requireElectionActor(request, { adminOnly: scope === "all" });
+      if (authorized && !authorized.ok) return jsonError(authorized.message, authorized.status, authorized.error);
+      const actor = authorized?.ok
+        ? { userId: authorized.userId, isAdmin: authorized.isAdmin }
+        : member ? { userId: member.authUserId, isAdmin: member.member.role === "admin" } : null;
+      const data = await listAwsElectionRows(scope as "public" | "mine" | "all", actor, status, trash);
+      const elections = data.map((row) => {
+        if (scope !== "public") return normalizeElection(row);
+        const e = {
+          id: String(row.id), name: String(row.name),
+          created_by: typeof row.created_by === "string" ? row.created_by : null,
+          content_restricted: row.content_restricted !== false,
+        };
+        if (!awsCanViewContent(request, e, actor)) {
+          return { id: e.id, name: e.name, content_restricted: true, restricted: true };
+        }
+        return normalizeElection(row.description_public === true || awsCanViewPrivate(request, e, actor)
+          ? row : { ...row, description: null });
+      });
+      return NextResponse.json({ elections }, { headers: { "Cache-Control": "private, no-store" } });
+    }
     const auth = scope === "all" ? await requireAdmin(request) : scope === "mine" ? await requireVoteCreator(request) : null;
     if (auth && !auth.ok) return jsonError(auth.message,auth.status,auth.error);
     const trash = searchParams.get("trash") === "1";
@@ -79,7 +113,7 @@ export async function GET(request: Request) {
     }, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
     return jsonError(
-      error instanceof Error ? error.message : "선거 목록을 불러오지 못했습니다.",
+      getAwsBackendMode() === "aws" ? "선거 목록을 불러오지 못했습니다." : error instanceof Error ? error.message : "선거 목록을 불러오지 못했습니다.",
       500,
     );
   }
@@ -91,7 +125,7 @@ export async function GET(request: Request) {
 // (POST /api/v1/elections, 조합 지갑 과금)를 쓴다.
 export async function POST(request: Request) {
   try {
-    const auth = await requireVoteCreator(request);
+    const auth = await requireElectionActor(request, { mutation: true });
     if (!auth.ok) {
       return jsonError(auth.message, auth.status, auth.error);
     }
@@ -141,7 +175,8 @@ export async function POST(request: Request) {
       contentRestricted: body.contentRestricted !== false,
       organizationName: typeof body.organizationName === "string" ? body.organizationName.trim() : "",
       descriptionPublic: body.descriptionPublic === true,
-      creatorId: auth.user.user.id,
+      creatorId: auth.userId,
+      smsTitle: smsTitle.value,
       audit: body.enableAudit === true,
       smsRequired: body.smsRequired === true,
       name,
@@ -157,9 +192,9 @@ export async function POST(request: Request) {
       return jsonError(result.message, result.status, result.error);
     }
 
-    scheduleNotifications();
+    if (getAwsBackendMode() === "legacy") scheduleNotifications();
     let created = result.election;
-    if (smsTitle.value) {
+    if (smsTitle.value && getAwsBackendMode() === "legacy") {
       const { data: titled } = await getServiceSupabase()
         .from("elections")
         .update({ sms_title: smsTitle.value })
@@ -176,7 +211,7 @@ export async function POST(request: Request) {
     });
   } catch (error) {
     return jsonError(
-      error instanceof Error ? error.message : "투표 생성 중 오류가 발생했습니다.",
+      getAwsBackendMode() === "aws" ? "투표 생성 중 오류가 발생했습니다." : error instanceof Error ? error.message : "투표 생성 중 오류가 발생했습니다.",
       500,
     );
   }
