@@ -1,3 +1,5 @@
+import { getAwsBackendMode } from "@/lib/aws/backend-mode";
+import { readAwsVoteLinkStatus } from "@/lib/aws/vote-store";
 import { getServiceDbSupabase } from "@/lib/supabase/server";
 import { normalizeElection } from "@/lib/utils";
 
@@ -13,6 +15,9 @@ type RegistryRow = {
  * column 은 token_hash 또는 code_hash. 없으면 null.
  */
 export async function loadVoterLinkStatus(column: "token_hash" | "code_hash", hash: string) {
+  const mode = getAwsBackendMode();
+  if (mode === "misconfigured") throw new Error("AWS_AUTH_MODE_MISCONFIGURED");
+  if (mode === "aws") return readAwsVoteLinkStatus(column, hash);
   const supabase = getServiceDbSupabase();
   await supabase.rpc("close_expired_elections");
 

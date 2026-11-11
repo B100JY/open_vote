@@ -1,3 +1,4 @@
+import { getAwsBackendMode } from "@/lib/aws/backend-mode";
 import { NextResponse } from "next/server";
 import { getClientIp, jsonError } from "@/lib/api-response";
 import { checkRateLimit, recordFailedAttempt } from "@/lib/rate-limit";
@@ -15,6 +16,7 @@ export async function POST(request: Request) {
   const ipAddress = getClientIp(request);
   const endpoint = "vote_code";
   try {
+    if (getAwsBackendMode() === "misconfigured") return jsonError("인증 설정을 확인할 수 없습니다.", 503);
     const limit = await checkRateLimit(ipAddress, endpoint);
     if (limit.blocked) {
       return jsonError(`코드를 여러 번 틀려 ${limit.remainingSeconds}초 동안 입력할 수 없습니다.`, 429, "rate_limit_exceeded");
@@ -36,6 +38,6 @@ export async function POST(request: Request) {
     }
     return grantElectionView(NextResponse.json(status), status.election.id);
   } catch (error) {
-    return jsonError(error instanceof Error ? error.message : "투표 정보를 불러오지 못했습니다.", 500);
+    return jsonError(getAwsBackendMode() === "aws" ? "투표 정보를 불러오지 못했습니다." : error instanceof Error ? error.message : "투표 정보를 불러오지 못했습니다.", 500);
   }
 }

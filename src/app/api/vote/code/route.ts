@@ -1,3 +1,5 @@
+import { getAwsBackendMode } from "@/lib/aws/backend-mode";
+import { castAwsPublicVote } from "@/lib/aws/vote-store";
 import { NextResponse } from "next/server";
 import { getClientIp, jsonError } from "@/lib/api-response";
 import { recordFailedAttempt, checkRateLimit } from "@/lib/rate-limit";
@@ -14,6 +16,8 @@ export async function POST(request: Request) {
   const endpoint = "cast_code_vote";
 
   try {
+    const mode = getAwsBackendMode();
+    if (mode === "misconfigured") return jsonError("인증 설정을 확인할 수 없습니다.", 503);
     const limit = await checkRateLimit(ipAddress, endpoint);
     if (limit.blocked) {
       return jsonError(
@@ -37,12 +41,13 @@ export async function POST(request: Request) {
       return jsonError("필수 항목이 누락되었거나 형식이 올바르지 않습니다.", 400);
     }
 
-    const supabase = getServiceDbSupabase();
-    const { data: result, error } = await supabase.rpc("cast_code_ballot", {
-      p_code_hash: hashVoterCode(code, pepper),
-      p_selection: selection,
-      p_receipt_hash: receiptHash,
-    });
+    const { data: result, error } = mode === "aws"
+      ? { data: await castAwsPublicVote("code", hashVoterCode(code, pepper), selection, receiptHash), error: null }
+      : await getServiceDbSupabase().rpc("cast_code_ballot", {
+          p_code_hash: hashVoterCode(code, pepper),
+          p_selection: selection,
+          p_receipt_hash: receiptHash,
+        });
 
     if (error) {
       await recordFailedAttempt(ipAddress, endpoint);
@@ -62,7 +67,7 @@ export async function POST(request: Request) {
       return jsonError(publicFailure.message, publicFailure.status, publicFailure.error);
     }
 
-    scheduleNotifications();
+    if (mode === "legacy") scheduleNotifications();
     return NextResponse.json({
       success: true,
       message: voteResult.message ?? "투표가 완료되었습니다.",
@@ -70,7 +75,7 @@ export async function POST(request: Request) {
     });
   } catch (error) {
     await recordFailedAttempt(ipAddress, endpoint);
-    return jsonError(error instanceof Error ? error.message : "투표 처리 중 오류가 발생했습니다.", 500);
+    return jsonError(getAwsBackendMode() === "aws" ? "투표 처리 중 오류가 발생했습니다." : error instanceof Error ? error.message : "투표 처리 중 오류가 발생했습니다.", 500);
   }
 }
 import { scheduleNotifications } from "@/lib/admin-notifications";

@@ -1,3 +1,5 @@
+import { getAwsBackendMode } from "@/lib/aws/backend-mode";
+import { castAwsPublicVote } from "@/lib/aws/vote-store";
 import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import { getClientIp, jsonError } from "@/lib/api-response";
@@ -17,6 +19,7 @@ function tokenHash(token: string) {
 /** 문자 토큰으로 선거/후보/투표 방식/참여상태를 조회한다(PII 미노출). */
 export async function GET(request: Request) {
   try {
+    if (getAwsBackendMode() === "misconfigured") return jsonError("인증 설정을 확인할 수 없습니다.", 503);
     const { searchParams } = new URL(request.url);
     const token = searchParams.get("token")?.trim() ?? "";
     if (!token) {
@@ -29,7 +32,7 @@ export async function GET(request: Request) {
     }
     return grantElectionView(NextResponse.json(status), status.election.id);
   } catch (error) {
-    return jsonError(error instanceof Error ? error.message : "투표 정보를 불러오지 못했습니다.", 500);
+    return jsonError(getAwsBackendMode() === "aws" ? "투표 정보를 불러오지 못했습니다." : error instanceof Error ? error.message : "투표 정보를 불러오지 못했습니다.", 500);
   }
 }
 
@@ -39,6 +42,8 @@ export async function POST(request: Request) {
   const endpoint = "cast_link_vote";
 
   try {
+    const mode = getAwsBackendMode();
+    if (mode === "misconfigured") return jsonError("인증 설정을 확인할 수 없습니다.", 503);
     const limit = await checkRateLimit(ipAddress, endpoint);
     if (limit.blocked) {
       return jsonError(
@@ -58,12 +63,13 @@ export async function POST(request: Request) {
       return jsonError("필수 항목이 누락되었거나 형식이 올바르지 않습니다.", 400);
     }
 
-    const supabase = getServiceDbSupabase();
-    const { data: result, error } = await supabase.rpc("cast_link_ballot", {
-      p_token: token,
-      p_selection: selection,
-      p_receipt_hash: receiptHash,
-    });
+    const { data: result, error } = mode === "aws"
+      ? { data: await castAwsPublicVote("link", token, selection, receiptHash), error: null }
+      : await getServiceDbSupabase().rpc("cast_link_ballot", {
+          p_token: token,
+          p_selection: selection,
+          p_receipt_hash: receiptHash,
+        });
 
     if (error) {
       await recordFailedAttempt(ipAddress, endpoint);
@@ -83,7 +89,7 @@ export async function POST(request: Request) {
       return jsonError(publicFailure.message, publicFailure.status, publicFailure.error);
     }
 
-    scheduleNotifications();
+    if (mode === "legacy") scheduleNotifications();
     return NextResponse.json({
       success: true,
       message: voteResult.message ?? "투표가 완료되었습니다.",
@@ -91,7 +97,7 @@ export async function POST(request: Request) {
     });
   } catch (error) {
     await recordFailedAttempt(ipAddress, endpoint);
-    return jsonError(error instanceof Error ? error.message : "투표 처리 중 오류가 발생했습니다.", 500);
+    return jsonError(getAwsBackendMode() === "aws" ? "투표 처리 중 오류가 발생했습니다." : error instanceof Error ? error.message : "투표 처리 중 오류가 발생했습니다.", 500);
   }
 }
 import { scheduleNotifications } from "@/lib/admin-notifications";

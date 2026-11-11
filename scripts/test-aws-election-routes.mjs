@@ -1,7 +1,7 @@
 // AWS independent election API end-to-end test: local disposable PostgreSQL 17 and local Next dev.
 // Never connects to Supabase, AWS, SMS provider or real OAuth.
 import assert from "node:assert/strict";
-import { generateKeyPairSync } from "node:crypto";
+import { generateKeyPairSync, createHash, createHmac } from "node:crypto";
 import { spawn, execFileSync } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:net";
@@ -100,7 +100,7 @@ try {
     const response=await fetch(origin+path,{signal:AbortSignal.timeout(12000),...opts});
     const raw=await response.text();
     let body;try {body=JSON.parse(raw);}catch {body={raw:raw.slice(0,120)};}
-    return {status:response.status,body};
+    return {status:response.status,body,setCookie:response.headers.get("set-cookie")};
   }
   let ready=false;
   for(let i=0;i<80;i++){
@@ -180,6 +180,77 @@ try {
   assert.equal(roster.status,200,JSON.stringify(roster.body));
   assert.equal(roster.body.voters.length,2);
   assert.ok(roster.body.voters.every(v=>!("token_hash" in v) && !("code_hash" in v)));
+  // AWS 기표 경로: 토큰/코드만 아는 익명 유권자, 쿠키 열람, 비밀투표, 개표 잠금을 검증한다.
+  const voterIds=sql(`SELECT id::text FROM app_open_vote.voter_registry
+    WHERE election_id='${eid}' ORDER BY id ASC`).split("\n").map(x=>x.trim());
+  assert.equal(voterIds.length,2);
+  const linkToken="local-only-synthetic-voter-token-one";
+  const testCode="ABC234";
+  const linkHash=createHash("sha256").update(linkToken).digest("hex");
+  const codeHash=createHmac("sha256",env.OPENVOTE_CODE_PEPPER).update(testCode).digest("hex");
+  sql(`UPDATE app_open_vote.voter_registry SET token_hash='${linkHash}'
+    WHERE id='${voterIds[0]}';
+    UPDATE app_open_vote.voter_registry SET code_hash='${codeHash}'
+    WHERE id='${voterIds[1]}';`);
+  const initialTimes=sql(`SELECT string_agg(id::text||'|'||created_at::text||'|'||updated_at::text, ';'
+    ORDER BY id) FROM app_open_vote.voter_registry WHERE election_id='${eid}'`);
+  const viewDenied=await request(`/api/elections/${eid}/results`);
+  assert.equal(viewDenied.status,403,JSON.stringify(viewDenied.body));
+  const ownerPending=await request(`/api/elections/${eid}/results`,{headers:hdr(creatorCookie)});
+  assert.equal(ownerPending.status,200,JSON.stringify(ownerPending.body));
+  assert.equal(ownerPending.body.results,null);
+  const ownerLedgerPending=await request(`/api/elections/${eid}/ledger`,{headers:hdr(creatorCookie)});
+  assert.equal(ownerLedgerPending.status,200,JSON.stringify(ownerLedgerPending.body));
+  assert.equal(ownerLedgerPending.body.ledger,null);
+  const linkStatus=await request(`/api/vote/link?token=${encodeURIComponent(linkToken)}`);
+  assert.equal(linkStatus.status,200,JSON.stringify(linkStatus.body));
+  assert.equal(linkStatus.body.election.id,eid);
+  assert.ok(!("voter_name" in linkStatus.body) && !("phone" in linkStatus.body));
+  const privateView=linkStatus.setCookie?.split(";")[0];
+  assert.ok(privateView,"temporary viewer cookie missing");
+  const viewPending=await request(`/api/elections/${eid}/ledger`,{headers:hdr(privateView)});
+  assert.equal(viewPending.status,200);
+  assert.equal(viewPending.body.ledger,null);
+
+  const receiptA="a".repeat(64);
+  const receiptB="b".repeat(64);
+  const linkVote=()=>request("/api/vote/link",{method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({token:linkToken,selection:{choices:["a"]},receiptHash:receiptA})});
+  let vote=await linkVote();
+  assert.equal(vote.status,200,JSON.stringify(vote.body));
+  assert.equal(vote.body.receiptHash,receiptA);
+  vote=await linkVote();
+  assert.equal(vote.status,403,JSON.stringify(vote.body));
+  assert.equal(vote.body.error,"vote_unavailable");
+  const statusByCode=await request("/api/vote/code/status",{method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({code:"ABC-234"})});
+  assert.equal(statusByCode.status,200,JSON.stringify(statusByCode.body));
+  assert.equal(statusByCode.body.hasVoted,false);
+  vote=await request("/api/vote/code",{method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({code:"ABC-234",selection:{choices:["b"]},receiptHash:receiptB})});
+  assert.equal(vote.status,200,JSON.stringify(vote.body));
+  assert.equal(vote.body.receiptHash,receiptB);
+  const postVoteTimes=sql(`SELECT string_agg(id::text||'|'||created_at::text||'|'||updated_at::text, ';'
+    ORDER BY id) FROM app_open_vote.voter_registry WHERE election_id='${eid}'`);
+  assert.equal(postVoteTimes,initialTimes,"voter timestamps changed on cast: anonymity violation");
+  assert.equal(sql(`SELECT count(*) FROM app_open_vote.ballots WHERE election_id='${eid}'`),"2");
+  assert.equal(sql(`SELECT count(*) FROM app_open_vote.voter_registry WHERE election_id='${eid}' AND has_voted`),"2");
+  const pendingAfterVotes=await request(`/api/elections/${eid}/results`,{headers:hdr(creatorCookie)});
+  assert.equal(pendingAfterVotes.body.results,null,"interim counts leaked after voting");
+  for(let i=0;i<5;i++){
+    const bad=await request("/api/vote/code/status",{method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({code:"BBBBBB"})});
+    assert.equal(bad.status,404,JSON.stringify(bad.body));
+  }
+  const blocked=await request("/api/vote/code/status",{method:"POST",
+    headers:{"Content-Type":"application/json"},body:JSON.stringify({code:"ABC-234"})});
+  assert.equal(blocked.status,429,JSON.stringify(blocked.body));
+  assert.equal(sql(`SELECT count(*) FROM app_open_vote.rate_limits WHERE endpoint='vote_code'`),"1");
+
   let patch=await request(`/api/elections/${eid}`,{method:"PATCH",
     headers:hdr(otherCookie,true),body:JSON.stringify({status:"closed"})});
   assert.equal(patch.status,403,JSON.stringify(patch.body));
@@ -190,6 +261,15 @@ try {
     headers:hdr(creatorCookie,true),body:JSON.stringify({status:"active"})});
   assert.equal(patch.status,409,JSON.stringify(patch.body));
   assert.equal(sql(`SELECT status FROM app_open_vote.elections WHERE id='${eid}'`),"closed");
+  const closedResults=await request(`/api/elections/${eid}/results`,{headers:hdr(creatorCookie)});
+  assert.equal(closedResults.status,200,JSON.stringify(closedResults.body));
+  assert.equal(closedResults.body.results.success,true);
+  const closedLedger=await request(`/api/elections/${eid}/ledger`,{headers:hdr(privateView)});
+  assert.equal(closedLedger.status,200,JSON.stringify(closedLedger.body));
+  assert.equal(closedLedger.body.ledger.success,true);
+  assert.ok(!JSON.stringify(closedLedger.body.ledger).includes(voterIds[0]));
+  assert.ok(!JSON.stringify(closedLedger.body.ledger).includes(voterIds[1]));
+
   assert.equal(sql(`SELECT count(*) FROM app_open_vote.audit_logs
     WHERE election_id='${eid}' AND event_type='election_status_changed'`),"2");
   const lifecycle=await request(`/api/elections/${eid}/lifecycle`,{method:"POST",
@@ -227,6 +307,12 @@ try {
 
   // 권한 변경은 캐시/쿠키만 믿지 않고 최신 DB 회원 역할로 판정한다.
   sql(`UPDATE app_open_vote.members SET role='admin' WHERE auth_user_id='${uuidOther}'`);
+  const memberListDenied=await request("/api/admin/members",{headers:hdr(creatorCookie)});
+  assert.equal(memberListDenied.status,403,JSON.stringify(memberListDenied.body));
+  const memberList=await request("/api/admin/members",{headers:hdr(otherCookie)});
+  assert.equal(memberList.status,200,JSON.stringify(memberList.body));
+  assert.equal(memberList.body.members.length,2);
+  assert.ok(memberList.body.members.every(m=>!m.auth_user_id && !m.google_sub));
   const allAllowed=await request("/api/elections?scope=all",{headers:hdr(otherCookie)});
   assert.equal(allAllowed.status,200,JSON.stringify(allAllowed.body));
   assert.ok(allAllowed.body.elections.some(e=>e.id===auditId));
@@ -236,7 +322,7 @@ try {
   const revoked=await request(`/api/elections/${auditId}/participants`,{headers:hdr(otherCookie)});
   assert.equal(revoked.status,401,JSON.stringify(revoked.body));
 
-  console.log("PASS local Next AWS cookies + election create/list/roster/status/lifecycle + role/CSRF/private visibility");
+  console.log("PASS local Next AWS cookies + elections + anonymous link/code vote + rate limits + closed-only reports + admin member read");
 } catch(error) {
   console.error(String(error?.stack??error).slice(0,2500));
   console.error("NEXT LOG TAIL",output.slice(-2000));

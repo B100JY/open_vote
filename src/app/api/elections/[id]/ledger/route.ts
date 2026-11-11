@@ -1,4 +1,6 @@
 import { NextResponse } from "next/server";
+import { getAwsBackendMode } from "@/lib/aws/backend-mode";
+import { awsBallotReport } from "@/lib/aws/ballot-report";
 import { jsonError } from "@/lib/api-response";
 import { getServiceSupabase } from "@/lib/supabase/server";
 import { normalizeElection } from "@/lib/utils";
@@ -16,6 +18,9 @@ export async function GET(
 ) {
   try {
     const { id } = await context.params;
+    const mode = getAwsBackendMode();
+    if (mode === "misconfigured") return jsonError("인증 설정을 확인할 수 없습니다.", 503);
+    if (mode === "aws") return awsBallotReport(request, id, "ledger");
     const denied = await requireElectionView(request, id);
     if (denied) return denied;
     const supabase = getServiceSupabase();

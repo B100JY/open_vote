@@ -1,3 +1,5 @@
+import { getAwsBackendMode } from "@/lib/aws/backend-mode";
+import { checkAwsRateLimit, recordAwsFailedAttempt } from "@/lib/aws/rate-limit-store";
 import { getServiceSupabase } from "@/lib/supabase/server";
 import {
   blockStatus,
@@ -25,6 +27,9 @@ function toSnapshot(row: RateLimitRow): RateLimitSnapshot {
 }
 
 export async function checkRateLimit(ipAddress: string, endpoint: string) {
+  const mode = getAwsBackendMode();
+  if (mode === "misconfigured") throw new Error("AWS_AUTH_MODE_MISCONFIGURED");
+  if (mode === "aws") return checkAwsRateLimit(ipAddress, endpoint);
   try {
     const supabase = getServiceSupabase();
     const { data } = await supabase
@@ -47,6 +52,9 @@ export async function checkRateLimit(ipAddress: string, endpoint: string) {
 }
 
 export async function recordFailedAttempt(ipAddress: string, endpoint: string) {
+  const mode = getAwsBackendMode();
+  if (mode === "misconfigured") throw new Error("AWS_AUTH_MODE_MISCONFIGURED");
+  if (mode === "aws") return recordAwsFailedAttempt(ipAddress, endpoint);
   try {
     const supabase = getServiceSupabase();
     const { data } = await supabase
