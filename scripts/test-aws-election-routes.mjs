@@ -48,6 +48,15 @@ async function initDb() {
       "04_functions_security.sql","05_triggers.sql","06_runtime_privileges.sql",
       "07_operational_defaults.sql"].map(x=>"db/aws-baseline/"+x),
   ]) sql(await readFile(file,"utf8"));
+  // 후속 독립 모아이투표 DB migration은 공유 Supabase에 적용하지 않는다.
+  const creditMigration=await readFile("db/aws-incremental/20261113_admin_credit_requests.sql","utf8");
+  sql(creditMigration);
+  sql(creditMigration); // 재적용 멱등성
+  assert.equal(sql("SET ROLE open_vote_app; SELECT count(*) FROM app_open_vote.admin_credit_requests;"),"0");
+  assert.equal(sql("SELECT has_table_privilege('open_vote_app','app_open_vote.admin_credit_requests','INSERT');"),"t");
+  assert.equal(sql("SELECT has_table_privilege('open_vote_app','app_open_vote.admin_credit_requests','UPDATE');"),"f");
+  assert.equal(sql("SELECT has_table_privilege('open_vote_app','app_open_vote.admin_credit_requests','DELETE');"),"f");
+
   const people = [
     [uuidCreator, memberCreator, "one@example.invalid","creator","google-sub-fixture-001", "local-opaque-session-001"],
     [uuidOther, memberOther, "two@example.invalid","creator","google-sub-fixture-002", "local-opaque-session-002"],
@@ -119,7 +128,7 @@ try {
     headers:{"Content-Type":"application/json"}, body:JSON.stringify({}) });
   assert.equal(blockedLegacy.status,503,JSON.stringify(blockedLegacy.body));
   assert.equal(blockedLegacy.body.error,"aws_route_not_migrated");
-  const blockedApi=await request("/api/admin/credits/grant",{
+  const blockedApi=await request("/api/vote/resend",{
     method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({})});
   assert.equal(blockedApi.status,503,JSON.stringify(blockedApi.body));
   const creatorCookie=await cookie("local-opaque-session-001");
@@ -472,11 +481,98 @@ try {
   assert.ok(allAllowed.body.elections.some(e=>e.id===auditId));
   const adminRoster=await request(`/api/elections/${auditId}/participants`,{headers:hdr(otherCookie)});
   assert.equal(adminRoster.status,200,JSON.stringify(adminRoster.body));
+  // 관리자 포인트 지급: 중복 네트워크 전송/동시 요청에도 원장·감사·잔액은 한 번만 변경.
+  const creditPayload={email:"one@example.invalid",amount:500,memo:"합성 관리자 포인트"};
+  const grantKey="bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const grant=(key,payload=creditPayload,cookieValue=otherCookie,originValue=origin)=>
+    request("/api/admin/credits/grant",{method:"POST",headers:{
+      ...hdr(cookieValue,true),"Idempotency-Key":key,Origin:originValue},
+      body:JSON.stringify(payload)});
+  const beforeGrant=Number(sql(`SELECT balance FROM app_open_vote.credit_accounts WHERE user_id='${uuidCreator}'`));
+  const deniedGrant=await grant(grantKey,creditPayload,creatorCookie);
+  assert.equal(deniedGrant.status,403,JSON.stringify(deniedGrant.body));
+  const wrongOriginGrant=await grant(grantKey,creditPayload,otherCookie,"https://evil.invalid");
+  assert.equal(wrongOriginGrant.status,403,JSON.stringify(wrongOriginGrant.body));
+  const noKeyGrant=await grant("",creditPayload);
+  assert.equal(noKeyGrant.status,400,JSON.stringify(noKeyGrant.body));
+  const unknownGrant=await grant("cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+    {email:"missing@example.invalid",amount:30,memo:"없는 회원"});
+  assert.equal(unknownGrant.status,404,JSON.stringify(unknownGrant.body));
+  const [parallelA,parallelB]=await Promise.all([grant(grantKey),grant(grantKey)]);
+  for(const result of [parallelA,parallelB]){
+    assert.equal(result.status,200,JSON.stringify(result.body));
+    assert.equal(result.body.balance,beforeGrant+500);
+    assert.equal(result.body.userId,uuidCreator);
+  }
+  assert.equal([parallelA.body.replayed,parallelB.body.replayed].filter(Boolean).length,1,
+    "the same idempotency key must post only once");
+  assert.equal(sql(`SELECT count(*) FROM app_open_vote.admin_credit_requests
+    WHERE request_id='${grantKey}'`),"1");
+  assert.equal(sql(`SELECT count(*) FROM app_open_vote.credit_transactions
+    WHERE user_id='${uuidCreator}' AND amount=500 AND tx_type='charge'`),"1");
+  assert.equal(sql(`SELECT count(*) FROM app_open_vote.audit_logs
+    WHERE event_type='credits_granted' AND details->>'request_id'='${grantKey}'`),"1");
+  assert.equal(Number(sql(`SELECT balance FROM app_open_vote.credit_accounts WHERE user_id='${uuidCreator}'`)),
+    beforeGrant+500);
+  const mismatchGrant=await grant(grantKey,{...creditPayload,amount:501});
+  assert.equal(mismatchGrant.status,409,JSON.stringify(mismatchGrant.body));
+  const insufficientKey="dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const insufficient=await grant(insufficientKey,
+    {...creditPayload,amount:-10_000,memo:"초과 차감"});
+  assert.equal(insufficient.status,400,JSON.stringify(insufficient.body));
+  assert.equal(Number(sql(`SELECT balance FROM app_open_vote.credit_accounts WHERE user_id='${uuidCreator}'`)),
+    beforeGrant+500);
+  assert.equal(sql(`SELECT count(*) FROM app_open_vote.admin_credit_requests
+    WHERE request_id='${insufficientKey}'`),"0");
+  const debitKey="eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+  const debit=await grant(debitKey,{...creditPayload,amount:-200,memo:"차감 시험"});
+  assert.equal(debit.status,200,JSON.stringify(debit.body));
+  assert.equal(debit.body.balance,beforeGrant+300);
+  const delayedReplay=await grant(grantKey);
+  assert.equal(delayedReplay.status,200,JSON.stringify(delayedReplay.body));
+  assert.equal(delayedReplay.body.replayed,true);
+  assert.equal(delayedReplay.body.balance,beforeGrant+500,
+    "replay must return original committed result, not the current wallet balance");
+  assert.equal(sql(`SELECT count(*) FROM app_open_vote.credit_transactions
+    WHERE user_id='${uuidCreator}' AND amount=-200 AND tx_type='admin_adjust'`),"1");
+  assert.equal(sql(`SELECT count(*) FROM app_open_vote.admin_credit_requests r
+    JOIN app_open_vote.credit_transactions t ON t.id=r.transaction_id
+    WHERE r.request_id='${debitKey}' AND t.amount=-200`),"1");
+
+  // 임시 PostgreSQL에만 테스트 트리거를 설치해 감사 저장 실패 시 금전 트랜잭션 전체 롤백 확인.
+  sql(`CREATE FUNCTION app_open_vote.test_credit_audit_abort() RETURNS trigger
+    LANGUAGE plpgsql AS $audit_rollback$ BEGIN
+      IF NEW.event_type='credits_granted' THEN RAISE EXCEPTION 'synthetic_audit_abort'; END IF;
+      RETURN NEW;
+    END $audit_rollback$;
+    CREATE TRIGGER test_credit_audit_abort BEFORE INSERT ON app_open_vote.audit_logs
+    FOR EACH ROW EXECUTE FUNCTION app_open_vote.test_credit_audit_abort();`);
+  const rollbackKey="ffffffff-ffff-4fff-8fff-ffffffffffff";
+  const beforeRollback=Number(sql(`SELECT balance FROM app_open_vote.credit_accounts
+    WHERE user_id='${uuidCreator}'`));
+  const preTransactions=sql(`SELECT count(*) FROM app_open_vote.credit_transactions
+    WHERE user_id='${uuidCreator}'`);
+  const rollbackAttempt=await grant(rollbackKey,
+    {...creditPayload,amount:125,memo:"감사 실패 롤백"});
+  assert.equal(rollbackAttempt.status,503,JSON.stringify(rollbackAttempt.body));
+  assert.equal(Number(sql(`SELECT balance FROM app_open_vote.credit_accounts
+    WHERE user_id='${uuidCreator}'`)),beforeRollback);
+  assert.equal(sql(`SELECT count(*) FROM app_open_vote.credit_transactions
+    WHERE user_id='${uuidCreator}'`),preTransactions);
+  assert.equal(sql(`SELECT count(*) FROM app_open_vote.admin_credit_requests
+    WHERE request_id='${rollbackKey}'`),"0");
+  sql("DROP TRIGGER test_credit_audit_abort ON app_open_vote.audit_logs; DROP FUNCTION app_open_vote.test_credit_audit_abort();");
+  const retryAfterRollback=await grant(rollbackKey,
+    {...creditPayload,amount:125,memo:"감사 실패 롤백"});
+  assert.equal(retryAfterRollback.status,200,JSON.stringify(retryAfterRollback.body));
+  assert.equal(retryAfterRollback.body.replayed,false);
+  assert.equal(retryAfterRollback.body.balance,beforeRollback+125);
+
   sql(`UPDATE app_open_vote.members SET role='suspended' WHERE auth_user_id='${uuidOther}'`);
   const revoked=await request(`/api/elections/${auditId}/participants`,{headers:hdr(otherCookie)});
   assert.equal(revoked.status,401,JSON.stringify(revoked.body));
 
-  console.log("PASS local Next AWS cookies + elections + anonymous link/code vote + rate limits + closed-only reports + admin member read + audited cast/seals/OTP + member session cast + legacy API isolation");
+  console.log("PASS local Next AWS cookies + elections + anonymous link/code vote + rate limits + closed-only reports + admin member read + audited cast/seals/OTP + member session cast + legacy API isolation + idempotent admin credits");
 } catch(error) {
   console.error(String(error?.stack??error).slice(0,2500));
   console.error("NEXT LOG TAIL",output.slice(-2000));

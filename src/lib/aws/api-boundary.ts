@@ -15,6 +15,7 @@ export function isMigratedAwsApi(pathname: string, method: string): boolean {
   if (pathname === "/api/aws-auth" || pathname.startsWith("/api/aws-auth/")) return true;
   if (pathname === "/api/auth/me") return method === "GET" || method === "PATCH";
   if (pathname === "/api/credits" || pathname === "/api/admin/members") return method === "GET";
+  if (pathname === "/api/admin/credits/grant") return method === "POST";
   if (pathname === "/api/elections/public-summary") return method === "GET";
   if (pathname === "/api/elections") return method === "GET" || method === "POST";
   if (pathname === "/api/vote/link") return method === "GET" || method === "POST";

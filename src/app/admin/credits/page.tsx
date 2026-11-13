@@ -8,6 +8,31 @@ import { Alert, Button, Field, Panel } from "@/components/ui";
 import { authHeaders } from "@/lib/client-auth";
 import { fetchJson } from "@/lib/client-fetch";
 
+const CREDIT_PENDING_KEY = "moai-admin-credit-pending-v1";
+
+/**
+ * 서버 응답이 유실돼도 같은 입력으로 다시 누르면 동일 요청 UUID를 사용한다.
+ * 세션 저장소에는 이메일·금액·사유 대신 입력 내용의 SHA-256만 남긴다.
+ */
+async function creditRequestKey(payload: { email: string; amount: number; memo: string }): Promise<string> {
+  const bytes = new TextEncoder().encode(JSON.stringify(payload));
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  const hash = Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join("");
+  const stored = sessionStorage.getItem(CREDIT_PENDING_KEY);
+  if (stored) {
+    try {
+      const pending = JSON.parse(stored) as { hash?: string; id?: string };
+      if (pending.hash === hash && typeof pending.id === "string" &&
+          /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(pending.id)) {
+        return pending.id;
+      }
+    } catch { /* 이전 기록이 손상되었으면 새 UUID로 교체한다. */ }
+  }
+  const id = crypto.randomUUID();
+  sessionStorage.setItem(CREDIT_PENDING_KEY, JSON.stringify({ hash, id }));
+  return id;
+}
+
 /** 독립형 투표에 사용하는 개인 지갑만 관리합니다. 노조링크 조합 지갑은 잠정 중단. */
 export default function CreditsPage() {
   return (
@@ -31,12 +56,15 @@ function OwnerCreditGrant() {
     setNotice("");
     setError("");
     try {
-      const data = await fetchJson<{ success: true; balance: number }>("/api/admin/credits/grant", {
+      const payload = { email: email.trim().toLowerCase(), amount: Number(amount), memo: memo.trim() };
+      const requestId = await creditRequestKey(payload);
+      const data = await fetchJson<{ success: true; balance: number; replayed?: boolean }>("/api/admin/credits/grant", {
         method: "POST",
-        headers: await authHeaders(),
-        body: JSON.stringify({ email: email.trim(), amount: Number(amount), memo }),
+        headers: { ...(await authHeaders()), "Idempotency-Key": requestId },
+        body: JSON.stringify(payload),
       });
-      setNotice(`처리 완료. 현재 잔액 ${data.balance.toLocaleString()}P`);
+      sessionStorage.removeItem(CREDIT_PENDING_KEY);
+      setNotice(`${data.replayed ? "이미 처리된 요청을 확인했습니다." : "처리 완료."} 현재 잔액 ${data.balance.toLocaleString()}P`);
       setAmount("");
       setMemo("");
     } catch (caught) {

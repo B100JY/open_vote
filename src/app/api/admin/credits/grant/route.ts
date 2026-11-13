@@ -1,3 +1,6 @@
+import { getAwsBackendMode } from "@/lib/aws/backend-mode";
+import { requireElectionActor } from "@/lib/aws/election-authority";
+import { grantAwsAdminCredits } from "@/lib/aws/admin-credit-grant";
 import { NextResponse } from "next/server";
 import { jsonError } from "@/lib/api-response";
 import { requireAdmin } from "@/lib/supabase/auth";
@@ -14,6 +17,23 @@ const MAX_GRANT = 100_000_000;
  */
 export async function POST(request: Request) {
   try {
+    if (getAwsBackendMode() !== "legacy") {
+      const actor = await requireElectionActor(request, { adminOnly: true, mutation: true });
+      if (!actor.ok) return jsonError(actor.message, actor.status, actor.error);
+      const body = (await request.json()) as Record<string, unknown>;
+      const result = await grantAwsAdminCredits({
+        requestId: request.headers.get("Idempotency-Key") ?? "",
+        actorId: actor.userId,
+        email: typeof body.email === "string" ? body.email : "",
+        amount: (typeof body.amount === "number" || typeof body.amount === "string")
+          ? Number(body.amount) : Number.NaN,
+        memo: typeof body.memo === "string" ? body.memo : "",
+      });
+      if (!result.ok) return jsonError(result.message, result.status, result.code);
+      return NextResponse.json({ success: true, userId: result.userId,
+        balance: result.balance, replayed: result.replayed },
+        { headers: { "Cache-Control": "private, no-store" } });
+    }
     const auth = await requireAdmin(request);
     if (!auth.ok) {
       return jsonError(auth.message, auth.status, auth.error);
@@ -94,7 +114,7 @@ export async function POST(request: Request) {
     return NextResponse.json({ success: true, userId, balance: result.balance ?? 0 });
   } catch (error) {
     return jsonError(
-      error instanceof Error ? error.message : "포인트 지급 중 오류가 발생했습니다.",
+      getAwsBackendMode() === "legacy" && error instanceof Error ? error.message : "포인트 지급 중 오류가 발생했습니다.",
       500,
     );
   }

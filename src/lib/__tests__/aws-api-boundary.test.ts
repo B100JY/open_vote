@@ -23,7 +23,7 @@ test("AWS 모드에는 보호된 선거·기표·관리 API의 정확한 메서�
     ["/api/vote/link", "GET"], ["/api/vote/code", "POST"],
     ["/api/vote/code/status", "POST"], ["/api/vote/audit", "POST"],
     ["/api/vote/otp", "POST"], ["/api/vote", "POST"],
-    ["/api/admin/members", "GET"],
+    ["/api/admin/members", "GET"], ["/api/admin/credits/grant", "POST"],
   ]) {
     assert.equal(isMigratedAwsApi(path, method), true, path + ":" + method);
     assert.equal(allowAwsApi("aws", path, method), true);
@@ -34,7 +34,7 @@ test("미완료 API는 AWS에서 fail-closed, 인증 설정 불일치는 제공�
   for (const [path, method] of [
     ["/api/auth/login", "POST"], ["/api/auth/google/start", "GET"],
     ["/api/vote/resend", "POST"], ["/api/vote/objection", "POST"],
-    ["/api/admin/credits/grant", "POST"], ["/api/admin/members", "POST"],
+    ["/api/admin/credits/grant", "GET"], ["/api/admin/members", "POST"],
     ["/api/elections", "DELETE"], [election + "/audit", "DELETE"],
     [election + "/participants/invite", "POST"],
     [election + "/participants/123/resend", "POST"],
