@@ -59,6 +59,8 @@ async function initDb() {
   sql(outboxSql);sql(outboxSql);
   const emailSql=await readFile("db/aws-incremental/20261113_email_voter_ses.sql","utf8");
   sql(emailSql);sql(emailSql);
+  const purgeSql=await readFile("db/aws-incremental/20261113_outbox_retention_purge.sql","utf8");
+  sql(purgeSql);sql(purgeSql);
   assert.equal(sql("SET ROLE open_vote_app; SELECT count(*) FROM app_open_vote.admin_credit_requests;"),"0");
   assert.equal(sql("SELECT has_table_privilege('open_vote_app','app_open_vote.admin_credit_requests','INSERT');"),"t");
   assert.equal(sql("SELECT has_table_privilege('open_vote_app','app_open_vote.admin_credit_requests','UPDATE');"),"f");
@@ -140,8 +142,7 @@ try {
     headers:{"Content-Type":"application/json"}, body:JSON.stringify({}) });
   assert.equal(blockedLegacy.status,503,JSON.stringify(blockedLegacy.body));
   assert.equal(blockedLegacy.body.error,"aws_route_not_migrated");
-  const blockedApi=await request("/api/vote/resend",{
-    method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({})});
+  const blockedApi=await request("/api/v1/wallet");
   assert.equal(blockedApi.status,503,JSON.stringify(blockedApi.body));
   const creatorCookie=await cookie("local-opaque-session-001");
   const otherCookie=await cookie("local-opaque-session-002");
@@ -316,6 +317,14 @@ try {
   const trashList=await request("/api/elections?scope=mine&trash=1",{headers:hdr(creatorCookie)});
   assert.equal(trashList.status,200,JSON.stringify(trashList.body));
   assert.ok(trashList.body.elections.some(e=>e.id===eid));
+  const objection=await request("/api/vote/objection",{method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({token:linkToken,reason:"합성 결과 삭제 보류 요청"})});
+  assert.equal(objection.status,200,JSON.stringify(objection.body));
+  assert.equal(objection.body.held,true);
+  assert.equal(sql(`SELECT count(*) FROM app_open_vote.election_objections
+    WHERE election_id='${eid}'`),"1");
+
   const restored=await request(`/api/elections/${eid}/lifecycle`,{method:"POST",
     headers:hdr(creatorCookie,true),body:JSON.stringify({action:"restore"})});
   assert.equal(restored.status,200,JSON.stringify(restored.body));
@@ -432,6 +441,20 @@ try {
   assert.equal(auditFinalBundle.body.events.at(-1).kind,"final");
   assert.ok(auditFinalBundle.body.report.every(x=>x.status!=="FAIL"),
     JSON.stringify(auditFinalBundle.body.report));
+  const receiptResult=await request(`/api/elections/${auditId}/receipt-bundle`,{
+    method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({witness:auditedCast.body.audit.witness}),
+  });
+  assert.equal(receiptResult.status,200,JSON.stringify(receiptResult.body));
+  assert.equal(receiptResult.body.format,"moai-audit-bundle-v1");
+  const forgedWitness=structuredClone(auditedCast.body.audit.witness);
+  forgedWitness.signature="0".repeat(128);
+  const forgedBundle=await request(`/api/elections/${auditId}/receipt-bundle`,{
+    method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({witness:forgedWitness}),
+  });
+  assert.equal(forgedBundle.status,403,JSON.stringify(forgedBundle.body));
+
 
   // 쿠키 기반 member_session 선거: 검증된 모아이투표 계정 UUID와 명부 UUID를 정확히 대조.
   const memberCreated=await request("/api/elections",{
@@ -700,6 +723,18 @@ try {
     const inviteStarted=await request(`/api/elections/${inviteElectionId}`,{
       method:"PATCH",headers:hdr(creatorCookie,true),body:JSON.stringify({status:"active"})});
     assert.equal(inviteStarted.status,200,JSON.stringify(inviteStarted.body));
+    const titleDenied=await request(`/api/elections/${inviteElectionId}/sms-title`,{
+      method:"PATCH",headers:hdr(otherCookie,true),
+      body:JSON.stringify({smsTitle:"접근하면 안됨"}),
+    });
+    assert.equal(titleDenied.status,403,JSON.stringify(titleDenied.body));
+    const titleSaved=await request(`/api/elections/${inviteElectionId}/sms-title`,{
+      method:"PATCH",headers:hdr(creatorCookie,true),
+      body:JSON.stringify({smsTitle:"가상 투표 안내"}),
+    });
+    assert.equal(titleSaved.status,200,JSON.stringify(titleSaved.body));
+    assert.equal(titleSaved.body.election.sms_title,"가상 투표 안내");
+
     const inviteUrl=`/api/elections/${inviteElectionId}/participants/sms-invite`;
     const quote=await request(inviteUrl,{headers:hdr(creatorCookie)});
     assert.equal(quote.status,200,JSON.stringify(quote.body));
@@ -766,10 +801,53 @@ try {
     assert.equal(await processOneSmsJob(invitePool,async()=>{throw Error("never retry");}),null);
     assert.equal(sql(`SELECT count(*) FROM app_open_vote.sms_dispatches
       WHERE election_id='${inviteElectionId}' AND state='unknown'`),"1");
+    // 본인 재발송은 명부 노출 없이 1회만 예약. 확정 실패에서만 한도 복원/환불.
+    const selfResend=()=>request("/api/vote/resend",{
+      method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({electionId:inviteElectionId,phone:"01012340002"}),
+    });
+    const selfFirst=await selfResend();
+    assert.equal(selfFirst.status,200,JSON.stringify(selfFirst.body));
+    assert.deepEqual((await selfResend()).body,selfFirst.body);
+    assert.equal(sql(`SELECT count(*) FROM app_open_vote.sms_dispatches
+      WHERE election_id='${inviteElectionId}' AND kind='self'`),"1");
+    assert.equal(sql(`SELECT count(*) FROM app_open_vote.voter_registry
+      WHERE election_id='${inviteElectionId}' AND phone='01012340002'
+      AND self_resend_used`),"1");
+    const selfFailure=await processOneSmsJob(invitePool,async()=> "failed");
+    assert.equal(selfFailure?.state,"failed");
+    assert.equal(sql(`SELECT count(*) FROM app_open_vote.voter_registry
+      WHERE election_id='${inviteElectionId}' AND phone='01012340002'
+      AND self_resend_used`),"0");
+    sql(`BEGIN;
+      SELECT set_config('moai.lifecycle','${inviteElectionId}',true);
+      UPDATE app_open_vote.elections
+        SET trashed_at=now()-interval '70 days',purge_after=now()-interval '1 day'
+        WHERE id='${inviteElectionId}';
+      COMMIT;`);
+    assert.equal(sql("SELECT app_open_vote.workspace_purge(25)"),"0",
+      "uncertain SMS outbox must block election purge");
+
+
   } finally {
     await invitePool.end();
     delete process.env.VOTE_AWS_SMS_OUTBOX_KEY;
   }
+  // 완료된 SES 이메일/쿠키 세션은 보존기간이 지난 선거와 함께 정리한다.
+  sql(`BEGIN;
+    SELECT set_config('moai.lifecycle','${emailId}',true);
+    UPDATE app_open_vote.elections
+      SET trashed_at=now()-interval '70 days',purge_after=now()-interval '1 day'
+      WHERE id='${emailId}';
+    COMMIT;`);
+  assert.equal(sql("SELECT app_open_vote.workspace_purge(25)"),"1");
+  assert.equal(sql(`SELECT count(*) FROM app_open_vote.aws_email_outbox o
+    JOIN app_open_vote.aws_email_magic_links l ON l.id=o.link_id
+    WHERE l.election_id='${emailId}'`),"0");
+  assert.equal(sql(`SELECT count(*) FROM app_open_vote.aws_email_voter_sessions
+    WHERE election_id='${emailId}'`),"0");
+  assert.equal(sql(`SELECT count(*) FROM app_open_vote.elections WHERE id='${emailId}'`),"0");
+
   // 권한 변경은 캐시/쿠키만 믿지 않고 최신 DB 회원 역할로 판정한다.
   sql(`UPDATE app_open_vote.members SET role='admin' WHERE auth_user_id='${uuidOther}'`);
   const memberListDenied=await request("/api/admin/members",{headers:hdr(creatorCookie)});

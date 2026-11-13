@@ -18,9 +18,9 @@ type Election = { name: string; sms_title: string | null; status: string; ends_a
 type Quote = { count: number; balance: number; standard: number; compact: number; legacyCredit: number };
 
 export type QueueInviteParams = {
-  electionId: string; actorId: string; baseUrl: string;
+  electionId: string; actorId: string | null; baseUrl: string;
   voterIds?: string[]; resendAll?: boolean; format: SmsFormat;
-  smsTitle?: string; kind?: "bulk" | "admin";
+  smsTitle?: string; kind?: "bulk" | "admin" | "self";
   dryRun?: boolean;
 };
 export type QueueInviteResult =
@@ -52,6 +52,15 @@ export async function queueAwsVoteInvites(params: QueueInviteParams): Promise<Qu
   if (!ELECTION_UUID.test(params.electionId) ||
       (params.voterIds && (!params.voterIds.length || params.voterIds.some(id=>!ELECTION_UUID.test(id))))) {
     return reject(400, "invalid_targets", "대상 명부가 올바르지 않습니다.");
+  }
+  const configuredOriginRaw=process.env.VOTE_LINK_BASE_URL||process.env.NEXT_PUBLIC_APP_URL||"";
+  const configuredOrigin=configuredOriginRaw.endsWith("/") ?
+    configuredOriginRaw.slice(0,-1) : configuredOriginRaw;
+  if (process.env.NODE_ENV !== "development" && !configuredOrigin) {
+    return reject(503,"invalid_vote_url","고정된 투표 서비스 주소를 확인해주세요.");
+  }
+  if (configuredOrigin && configuredOrigin !== params.baseUrl) {
+    return reject(503,"invalid_vote_url","투표 서비스 주소가 설정값과 일치하지 않습니다.");
   }
   if (!/^https:\/\/[a-z0-9.-]+(?::[0-9]+)?$/i.test(params.baseUrl) &&
       !(process.env.NODE_ENV === "development" && /^http:\/\/127\.0\.0\.1:[0-9]+$/.test(params.baseUrl))) {

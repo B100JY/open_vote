@@ -24,11 +24,16 @@ export function isMigratedAwsApi(pathname: string, method: string): boolean {
   if (pathname === "/api/elections") return method === "GET" || method === "POST";
   if (pathname === "/api/vote/link") return method === "GET" || method === "POST";
   if (["/api/vote", "/api/vote/audit", "/api/vote/otp", "/api/vote/code",
-    "/api/vote/code/status"].includes(pathname)) return method === "POST";
+    "/api/vote/code/status", "/api/vote/resend", "/api/vote/objection"].includes(pathname))
+    return method === "POST";
   if (invitePath.test(pathname)) return method === "GET" || method === "POST";
   if (resendPath.test(pathname)) return method === "POST";
   const emailInvitePath = new RegExp(`^/api/elections/${uuid}/participants/invite$`);
   if (emailInvitePath.test(pathname)) return method === "POST";
+  const titlePath=new RegExp(`^/api/elections/${uuid}/sms-title$`);
+  const receiptBundlePath=new RegExp(`^/api/elections/${uuid}/receipt-bundle$`);
+  if(titlePath.test(pathname))return method==="PATCH";
+  if(receiptBundlePath.test(pathname))return method==="POST";
   const match = pathname.match(electionPath);
   if (!match) return false;
   switch (match[1]) {

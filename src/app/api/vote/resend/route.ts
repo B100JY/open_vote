@@ -1,3 +1,6 @@
+import { getAwsBackendMode } from "@/lib/aws/backend-mode";
+import { getAwsPool } from "@/lib/aws/db";
+import { queueAwsVoteInvites } from "@/lib/aws/sms-invites";
 import { NextResponse } from "next/server";
 import { getClientIp, jsonError } from "@/lib/api-response";
 import { checkRateLimit, recordFailedAttempt } from "@/lib/rate-limit";
@@ -36,6 +39,26 @@ export async function POST(request: Request) {
       return jsonError("휴대폰 번호를 확인해 주세요.", 400, "invalid_phone");
     }
 
+    const mode=getAwsBackendMode();
+    if(mode!=="legacy"){
+      // 명부·잔액·발송 가능 여부는 외부 응답으로 공개하지 않는다.
+      if(mode==="aws"){
+        const {rows}=await getAwsPool().query<{id:string}>(
+          `SELECT id::text FROM app_open_vote.voter_registry
+            WHERE election_id=$1::uuid AND phone=$2::text
+              AND NOT has_voted AND NOT self_resend_used LIMIT 1`,
+          [electionId,phone],
+        );
+        if(rows[0]){
+          await queueAwsVoteInvites({
+            electionId,voterIds:[rows[0].id],kind:"self",actorId:null,
+            format:"standard",baseUrl:getVoteLinkBaseUrl(request),
+          });
+        }
+      }
+      return NextResponse.json({message:UNIFORM_MESSAGE},
+        {headers:{"Cache-Control":"private, no-store"}});
+    }
     const supabase = getServiceDbSupabase();
     const { data: voter, error } = await supabase.from("voter_registry").select("id").eq("election_id",electionId).eq("phone",phone).eq("has_voted",false).eq("self_resend_used",false).maybeSingle();
     if (error || !voter) {
