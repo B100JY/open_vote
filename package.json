@@ -17,6 +17,8 @@
     "test:aws-auth-db": "node scripts/test-aws-auth-db.mjs",
     "test:aws-legacy-db": "node scripts/test-aws-legacy-baseline.mjs",
     "test:aws-election-api": "node scripts/test-aws-election-routes.mjs",
+    "test:aws-migrate": "node scripts/test-aws-production-migration.mjs",
+    "aws:package-migration": "node scripts/aws-package-migration.mjs",
     "aws:generate": "drizzle-kit generate --config drizzle.aws.config.ts"
   },
   "dependencies": {
