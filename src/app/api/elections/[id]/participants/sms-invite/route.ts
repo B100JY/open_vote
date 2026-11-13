@@ -1,3 +1,8 @@
+import { getAwsBackendMode } from "@/lib/aws/backend-mode";
+import { requireElectionActor, canActorManageElection } from "@/lib/aws/election-authority";
+import { getAwsPool } from "@/lib/aws/db";
+import { queueAwsVoteInvites } from "@/lib/aws/sms-invites";
+import { ELECTION_UUID } from "@/lib/aws/election-store";
 import { NextResponse } from "next/server";
 import { jsonError } from "@/lib/api-response";
 import { canManageElection, requireVoteCreator } from "@/lib/supabase/auth";
@@ -24,6 +29,31 @@ export async function POST(
   context: { params: Promise<{ id: string }> },
 ) {
   try {
+    if (getAwsBackendMode() !== "legacy") {
+      const actor = await requireElectionActor(request,{ mutation: true });
+      if (!actor.ok) return jsonError(actor.message,actor.status,actor.error);
+      const { id }=await context.params;
+      if (!ELECTION_UUID.test(id)) return jsonError("선거를 찾을 수 없습니다.",404);
+      const { rows } = await getAwsPool().query<{created_by:string|null}>(
+        "SELECT created_by::text FROM app_open_vote.elections WHERE id=$1::uuid",[id]);
+      if (!rows[0] || !canActorManageElection(actor,rows[0].created_by))
+        return jsonError("이 선거의 문자를 예약할 권한이 없습니다.",403);
+      const body=(await request.json().catch(()=>({}))) as Record<string,unknown>;
+      const format=parseSmsFormat(body.format);
+      if (!format) return jsonError("문자 형식을 확인해주세요.",400);
+      const result=await queueAwsVoteInvites({
+        electionId:id,actorId:actor.userId,baseUrl:getVoteLinkBaseUrl(request),
+        dryRun:body.dryRun===true,resendAll:body.resendAll===true,
+        format,smsTitle:typeof body.smsTitle==="string"?body.smsTitle:undefined,
+      });
+      if (!result.ok) return jsonError(result.message,result.status,result.error);
+      return NextResponse.json({
+        requested:result.requested,queued:result.queued,sent:0,failed:0,skipped:0,
+        dryRun:result.dryRun,batchId:null,stopped:null,failures:[],
+        cost:0,refunded:0,reserved:result.reserved,uncertain:false,
+        message:result.queued?"문자 발송 대기열에 접수되었습니다. 실제 전송 결과는 별도로 확인해주세요.":"예약할 대상이 없습니다.",
+      },{status:result.queued?202:200,headers:{"Cache-Control":"private, no-store"}});
+    }
     const auth = await requireVoteCreator(request);
     if (!auth.ok) {
       return jsonError(auth.message, auth.status, auth.error);
@@ -81,6 +111,27 @@ export async function POST(
 
 /** 발송 전 대상 수·잔액·형식별 예상 예약액. 제공자 호출/발송 없음. */
 export async function GET(request: Request, context: { params: Promise<{ id: string }> }) {
+  if (getAwsBackendMode() !== "legacy") {
+    const actor=await requireElectionActor(request);
+    if (!actor.ok) return jsonError(actor.message,actor.status,actor.error);
+    const { id }=await context.params;
+    if (!ELECTION_UUID.test(id)) return jsonError("선거를 찾을 수 없습니다.",404);
+    const { rows }=await getAwsPool().query<{created_by:string|null}>(
+      "SELECT created_by::text FROM app_open_vote.elections WHERE id=$1::uuid",[id]);
+    if (!rows[0] || !canActorManageElection(actor,rows[0].created_by))
+      return jsonError("권한이 없습니다.",403);
+    const url=new URL(request.url),voterId=url.searchParams.get("voterId");
+    if (voterId && !ELECTION_UUID.test(voterId)) return jsonError("유권자 정보가 올바르지 않습니다.",400);
+    const quote=await queueAwsVoteInvites({
+      electionId:id,actorId:actor.userId,baseUrl:getVoteLinkBaseUrl(request),
+      voterIds:voterId?[voterId]:undefined,
+      resendAll:url.searchParams.get("resendAll")==="1",
+      format:"standard",dryRun:true,
+    });
+    if (!quote.ok) return jsonError(quote.message,quote.status,quote.error);
+    const prices=getSmsPrices();
+    return NextResponse.json({ ...quote.quote,prices },{headers:{"Cache-Control":"private, no-store"}});
+  }
   const auth = await requireVoteCreator(request);
   if (!auth.ok) return jsonError(auth.message,auth.status);
   const { id } = await context.params, db = getServiceDbSupabase();

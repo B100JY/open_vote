@@ -24,6 +24,9 @@ test("AWS 모드에는 보호된 선거·기표·관리 API의 정확한 메서�
     ["/api/vote/code/status", "POST"], ["/api/vote/audit", "POST"],
     ["/api/vote/otp", "POST"], ["/api/vote", "POST"],
     ["/api/admin/members", "GET"], ["/api/admin/credits/grant", "POST"],
+    [election + "/participants/sms-invite", "GET"],
+    [election + "/participants/sms-invite", "POST"],
+    [election + "/participants/" + "22222222-2222-4222-8222-222222222222" + "/resend", "POST"],
   ]) {
     assert.equal(isMigratedAwsApi(path, method), true, path + ":" + method);
     assert.equal(allowAwsApi("aws", path, method), true);

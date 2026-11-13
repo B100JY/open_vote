@@ -1,3 +1,4 @@
+import { queueAwsAuditOtp } from "@/lib/aws/sms-outbox";
 import { getAwsBackendMode } from "@/lib/aws/backend-mode";
 import { resolveAwsAuditCredential, confirmAwsAuditOtp } from "@/lib/aws/audit-store";
 import { NextResponse } from "next/server";
@@ -57,9 +58,19 @@ async function handleAwsAuditOtp(request: Request) {
     }
     const body = (await request.json()) as Record<string, unknown>;
     if (body.action === "request") {
+      const voter = await resolveAwsAuditCredential(request, body);
+      if (!voter || voter.has_voted) {
+        await recordFailedAttempt(ip, "precast_otp");
+        return NextResponse.json({ message: "투표 자격을 확인해주세요." }, { status: 403 });
+      }
+      const result = await queueAwsAuditOtp(voter.id);
+      if (!result.ok) return NextResponse.json({
+        message: result.status === 503 ? "문자 인증 대기열을 사용할 수 없습니다." : "발송 대기 중이거나 인증 횟수·잔액을 확인해주세요.",
+      }, { status: result.status, headers: { "Cache-Control": "no-store" } });
       return NextResponse.json({
-        message: "문자 인증 발송을 준비 중입니다. 선거 관리자에게 문의해주세요.",
-      }, { status: 503, headers: { "Cache-Control": "no-store" } });
+        challenge: result.challenge, expiresIn: result.expiresIn,
+        retryAfter: result.retryAfter, queued: true,
+      }, { headers: { "Cache-Control": "private, no-store" } });
     }
     if (body.action !== "verify") {
       return NextResponse.json({ message: "요청 형식 오류" }, { status: 400 });

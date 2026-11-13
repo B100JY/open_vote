@@ -9,7 +9,7 @@ import { checkSmsTitle, defaultSmsTitle } from "@/lib/sms-title";
 import type { Election } from "@/lib/types";
 
 type Quote = { count: number; balance: number; standard: number; compact: number; legacyCredit: number; prices: { standard: number; compact: number } };
-type Result = { sent?: number; failed?: number; skipped?: number; stopped?: string | null; cost?: number; refunded?: number; resendCount?: number | null; message?: string; uncertain?: boolean };
+type Result = { sent?: number; queued?: number; reserved?: number; failed?: number; skipped?: number; stopped?: string | null; cost?: number; refunded?: number; resendCount?: number | null; message?: string; uncertain?: boolean };
 
 const EXAMPLE_VALUES = new Set(["유권자", "개인링크", "ABC-012"]);
 

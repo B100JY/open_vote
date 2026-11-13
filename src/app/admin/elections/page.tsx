@@ -371,7 +371,7 @@ function ManageElections() {
           ))}
         </div>
       )}
-      {sendDialog ? <SmsSendDialog {...sendDialog} onClose={()=>setSendDialog(null)} onStarted={()=>{setNotice("투표를 시작했습니다."); void load();}} onSent={result=>{setNotice(`문자 ${result.sent ?? 0}건 발송 · ${result.cost ?? 0}P 사용 · ${result.refunded ?? 0}P 반환`); void load();}}/> : null}
+      {sendDialog ? <SmsSendDialog {...sendDialog} onClose={()=>setSendDialog(null)} onStarted={()=>{setNotice("투표를 시작했습니다."); void load();}} onSent={result=>{setNotice(result.queued ? `문자 ${result.queued}건 발송 대기열 접수 · ${result.reserved ?? 0}P 예약 (실제 전송 결과 확인 필요)` : `문자 ${result.sent ?? 0}건 발송 · ${result.cost ?? 0}P 사용 · ${result.refunded ?? 0}P 반환`); void load();}}/> : null}
     </div>
   );
 }

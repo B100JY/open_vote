@@ -22,7 +22,9 @@ type CreateRpc = {
  * 문자 발송/과금은 여기서 절대 수행하지 않는다(기존 단가 0 정책).
  */
 export async function createElectionAws(input: CreateElectionInput): Promise<CreateElectionResult> {
-  if (input.smsRequired && (process.env.MOAI_OTP_SEND_ENABLED !== "true" || !process.env.MOAI_OTP_TEMPLATE)) {
+  if (input.smsRequired && (process.env.VOTE_AWS_SMS_QUEUE_ENABLED !== "true" ||
+      !/^[a-f0-9]{64}$/i.test(process.env.VOTE_AWS_SMS_OUTBOX_KEY ?? "") ||
+      !process.env.MOAI_OTP_TEMPLATE)) {
     return { ok: false, status: 503, error: "otp_not_configured", message: "문자 인증 발송이 준비되지 않아 과금 전에 중단했습니다." };
   }
   let signer: ReturnType<typeof auditSigner> | undefined;

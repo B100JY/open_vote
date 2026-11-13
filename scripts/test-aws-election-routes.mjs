@@ -8,6 +8,8 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { serializeSignedCookie } from "better-call";
+import pg from "pg";
+import { processOneSmsJob } from "./aws-sms-worker.mjs";
 
 const root = await mkdtemp(join(tmpdir(), "moai-aws-routes-"));
 const bin = process.env.PG_TEST_BIN ?? "C:/Program Files/PostgreSQL/17/bin";
@@ -52,6 +54,8 @@ async function initDb() {
   const creditMigration=await readFile("db/aws-incremental/20261113_admin_credit_requests.sql","utf8");
   sql(creditMigration);
   sql(creditMigration); // 재적용 멱등성
+  const outboxSql=await readFile("db/aws-incremental/20261113_sms_outbox.sql","utf8");
+  sql(outboxSql);sql(outboxSql);
   assert.equal(sql("SET ROLE open_vote_app; SELECT count(*) FROM app_open_vote.admin_credit_requests;"),"0");
   assert.equal(sql("SELECT has_table_privilege('open_vote_app','app_open_vote.admin_credit_requests','INSERT');"),"t");
   assert.equal(sql("SELECT has_table_privilege('open_vote_app','app_open_vote.admin_credit_requests','UPDATE');"),"f");
@@ -97,6 +101,9 @@ try {
     BETTER_AUTH_SECRET:secret,
     MOAI_AUDIT_PRIVATE_JWK:JSON.stringify(ephemeralAuditKey),
     OPENVOTE_CODE_PEPPER:"local-only-voter-view-pepper-1234567890",
+    VOTE_AWS_SMS_QUEUE_ENABLED:"true",
+    VOTE_AWS_SMS_OUTBOX_KEY:"ab".repeat(32),
+    MOAI_OTP_TEMPLATE:"synthetic-otp-only",
     GOOGLE_OAUTH_CLIENT_ID:"local-only-google-client-id",
     GOOGLE_OAUTH_CLIENT_SECRET:"local-only-google-client-secret",
   });
@@ -349,7 +356,7 @@ try {
   const disabledOtp=await request("/api/vote/otp",{
     method:"POST",headers:{"Content-Type":"application/json"},
     body:JSON.stringify({token:auditToken,action:"request"})});
-  assert.equal(disabledOtp.status,503,JSON.stringify(disabledOtp.body));
+  assert.equal(disabledOtp.status,429,JSON.stringify(disabledOtp.body));
   assert.equal(sql(`SELECT balance FROM app_open_vote.credit_accounts
     WHERE user_id='${uuidCreator}'`),balanceBeforeOtp);
   // 임시 DB에 안전하게 준비한 합성 OTP의 확인/재요청: 실제 문자발송·과금 없음.
@@ -468,6 +475,187 @@ try {
   assert.equal(emailVote.status,503,"email-matching is not independent identity proof");
   assert.equal(emailVote.body.error,"email_auth_unavailable");
 
+  // 독립 outbox: 실제 provider 없이 감사 OTP 과금·실패 환불·성공 승인·불명확 보류.
+  const workerPool = new pg.Pool({
+    connectionString:env.DATABASE_URL,ssl:false,
+  });
+  process.env.VOTE_AWS_SMS_OUTBOX_KEY=env.VOTE_AWS_SMS_OUTBOX_KEY;
+  try {
+    const otpElection=await request("/api/elections",{
+      method:"POST",headers:hdr(creatorCookie,true),
+      body:JSON.stringify({ ...createBody,name:"합성 OTP 대기열 선거",
+        voters:[{phone:"01012340009",name:"테스트 OTP"}],
+        enableAudit:true,smsRequired:true }),
+    });
+    assert.equal(otpElection.status,200,JSON.stringify(otpElection.body));
+    const otpElectionId=otpElection.body.election.id;
+    const otpVoter=sql(`SELECT id::text FROM app_open_vote.voter_registry
+       WHERE election_id='${otpElectionId}'`).trim();
+    const otpToken="local-only-otp-invite-token";
+    sql(`UPDATE app_open_vote.voter_registry SET token_hash=
+       encode(extensions.digest('${otpToken}','sha256'),'hex') WHERE id='${otpVoter}'`);
+    const act=await request(`/api/elections/${otpElectionId}`,{
+      method:"PATCH",headers:hdr(creatorCookie,true),body:JSON.stringify({status:"active"})});
+    assert.equal(act.status,200,JSON.stringify(act.body));
+    const req=()=>request("/api/vote/otp",{method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({token:otpToken,action:"request"})});
+    const startBalance=Number(sql(`SELECT balance FROM app_open_vote.credit_accounts
+      WHERE user_id='${uuidCreator}'`));
+    const [first,second]=await Promise.all([req(),req()]);
+    assert.equal([first.status,second.status].filter(status=>status===200).length,1,
+      JSON.stringify([first.body,second.body]));
+    assert.equal([first.status,second.status].filter(status=>status===429).length,1);
+    const token=first.status===200?first.body.challenge:second.body.challenge;
+    assert.equal(Number(sql(`SELECT balance FROM app_open_vote.credit_accounts
+      WHERE user_id='${uuidCreator}'`)),startBalance-1);
+    assert.equal(sql(`SELECT count(*) FROM app_open_vote.aws_sms_outbox
+      WHERE kind='otp' AND entity_id='${token}'`),"1");
+    const failed=await processOneSmsJob(workerPool,async job=>{
+      assert.equal(job.template,"synthetic-otp-only");
+      assert.match(job.variables.code,/^[0-9]{6}$/);
+      return "failed";
+    });
+    assert.equal(failed?.state,"failed");
+    assert.equal(Number(sql(`SELECT balance FROM app_open_vote.credit_accounts
+      WHERE user_id='${uuidCreator}'`)),startBalance);
+    assert.equal(sql(`SELECT count(*) FROM app_open_vote.credit_transactions
+      WHERE memo='문자 인증 발송 실패 환불' AND election_id='${otpElectionId}'`),"1");
+    assert.equal(await processOneSmsJob(workerPool,async()=>{throw Error("should not retry");}),null);
+    sql(`UPDATE app_open_vote.audit_otp SET sent_at=now()-interval '2 minutes'
+      WHERE registry_id='${otpVoter}'`);
+    const again=await req();
+    assert.equal(again.status,200,JSON.stringify(again.body));
+    const delivered=await processOneSmsJob(workerPool,async job=>{
+      assert.equal(job.phone,"01012340009");
+      return "sent";
+    });
+    assert.equal(delivered?.state,"sent");
+    assert.equal(sql(`SELECT ready FROM app_open_vote.audit_otp
+      WHERE registry_id='${otpVoter}'`),"t");
+    assert.equal(sql(`SELECT count(*) FROM app_open_vote.audit_otp_charges
+      WHERE registry_id='${otpVoter}' AND state='sent'`),"1");
+    assert.equal(await processOneSmsJob(workerPool,async()=>{throw Error("duplicate!");}),null);
+
+    const unknownElection=await request("/api/elections",{
+      method:"POST",headers:hdr(creatorCookie,true),
+      body:JSON.stringify({ ...createBody,name:"불명확 전송 테스트",
+        voters:[{phone:"01012340008",name:"미확정"}],
+        enableAudit:true,smsRequired:true }),
+    });
+    assert.equal(unknownElection.status,200,JSON.stringify(unknownElection.body));
+    const unknownId=unknownElection.body.election.id;
+    const unknownVoter=sql(`SELECT id::text FROM app_open_vote.voter_registry
+       WHERE election_id='${unknownId}'`).trim();
+    const unknownToken="local-only-unknown-otp";
+    sql(`UPDATE app_open_vote.voter_registry SET token_hash=
+       encode(extensions.digest('${unknownToken}','sha256'),'hex') WHERE id='${unknownVoter}'`);
+    const activeUnknown=await request(`/api/elections/${unknownId}`,{
+      method:"PATCH",headers:hdr(creatorCookie,true),body:JSON.stringify({status:"active"})});
+    assert.equal(activeUnknown.status,200);
+    const unknownRequest=()=>request("/api/vote/otp",{method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({token:unknownToken,action:"request"})});
+    const unknownQueued=await unknownRequest();
+    assert.equal(unknownQueued.status,200,JSON.stringify(unknownQueued.body));
+    const balanceBeforeTimeout=Number(sql(`SELECT balance FROM app_open_vote.credit_accounts
+      WHERE user_id='${uuidCreator}'`));
+    const unknown=await processOneSmsJob(workerPool,async()=>{throw Error("transport timeout");});
+    assert.equal(unknown?.state,"unknown");
+    assert.equal(Number(sql(`SELECT balance FROM app_open_vote.credit_accounts
+      WHERE user_id='${uuidCreator}'`)),balanceBeforeTimeout);
+    const unknownRetry=await unknownRequest();
+    assert.equal(unknownRetry.status,429,JSON.stringify(unknownRetry.body));
+    assert.equal(sql(`SELECT count(*) FROM app_open_vote.audit_otp_charges
+      WHERE registry_id='${unknownVoter}' AND state='sending'`),"1");
+    assert.equal(await processOneSmsJob(workerPool,async()=>{throw Error("no retry");}),null);
+  } finally {
+    await workerPool.end();
+    delete process.env.VOTE_AWS_SMS_OUTBOX_KEY;
+  }
+  // 일반 초대/관리자 재발송: 예약·토큰 교체·암호화 큐 원자성 / 확정 실패 환불 / 불명확 전송 보류.
+  const invitePool=new pg.Pool({connectionString:env.DATABASE_URL,ssl:false});
+  process.env.VOTE_AWS_SMS_OUTBOX_KEY=env.VOTE_AWS_SMS_OUTBOX_KEY;
+  try {
+    const inviteElection=await request("/api/elections",{
+      method:"POST",headers:hdr(creatorCookie,true),
+      body:JSON.stringify({...createBody,name:"합성 문자 초대",enableAudit:false}),
+    });
+    assert.equal(inviteElection.status,200,JSON.stringify(inviteElection.body));
+    const inviteElectionId=inviteElection.body.election.id;
+    const inviteStarted=await request(`/api/elections/${inviteElectionId}`,{
+      method:"PATCH",headers:hdr(creatorCookie,true),body:JSON.stringify({status:"active"})});
+    assert.equal(inviteStarted.status,200,JSON.stringify(inviteStarted.body));
+    const inviteUrl=`/api/elections/${inviteElectionId}/participants/sms-invite`;
+    const quote=await request(inviteUrl,{headers:hdr(creatorCookie)});
+    assert.equal(quote.status,200,JSON.stringify(quote.body));
+    assert.equal(quote.body.count,2);
+    const beforeInvite=Number(sql(`SELECT balance FROM app_open_vote.credit_accounts
+      WHERE user_id='${uuidCreator}'`));
+    const enqueue=()=>request(inviteUrl,{method:"POST",
+      headers:hdr(creatorCookie,true),
+      body:JSON.stringify({format:"standard",smsTitle:"합성 초대"})});
+    const reserved=await enqueue();
+    assert.equal(reserved.status,202,JSON.stringify(reserved.body));
+    assert.equal(reserved.body.queued,2);
+    assert.equal(reserved.body.sent,0);
+    assert.equal(reserved.body.reserved,quote.body.standard);
+    assert.equal(Number(sql(`SELECT balance FROM app_open_vote.credit_accounts
+      WHERE user_id='${uuidCreator}'`)),beforeInvite-quote.body.standard);
+    assert.equal(sql(`SELECT count(*) FROM app_open_vote.aws_sms_outbox
+      WHERE kind='invite' AND election_id='${inviteElectionId}' AND state='pending'`),"2");
+    assert.equal(sql(`SELECT count(*) FROM app_open_vote.aws_sms_outbox
+      WHERE election_id='${inviteElectionId}'
+      AND payload_sealed LIKE '%0101234%'`),"0","phone plaintext in outbox");
+    const duplicateEnqueue=await enqueue();
+    assert.equal(duplicateEnqueue.status,409,JSON.stringify(duplicateEnqueue.body));
+    let gotSent=false,gotFailed=false;
+    const processedInviteStates=[];
+    for(let i=0;i<2;i++){
+      const dispatched=await processOneSmsJob(invitePool,async job=>{
+        const inviteLink=new URL(job.variables.url);
+        assert.ok(inviteLink.pathname.startsWith("/v/"));
+        assert.ok(inviteLink.protocol==="https:" || inviteLink.origin===origin);
+        assert.match(job.variables.code,/^[A-Z0-9]{3}-[A-Z0-9]{3}$/);
+        return job.phone==="01012340001"?"sent":"failed";
+      });
+      processedInviteStates.push(dispatched ? `${dispatched.state}/${dispatched.providerCalled}` : "none");
+      if(dispatched?.state==="sent")gotSent=true;
+      if(dispatched?.state==="failed")gotFailed=true;
+    }
+    assert.ok(gotSent&&gotFailed,"one sent and one failure: "+processedInviteStates.join(","));
+    assert.equal(sql(`SELECT count(*) FROM app_open_vote.sms_dispatches
+      WHERE election_id='${inviteElectionId}' AND state='sent'`),"1");
+    assert.equal(sql(`SELECT count(*) FROM app_open_vote.sms_dispatches
+      WHERE election_id='${inviteElectionId}' AND state='failed'`),"1");
+    assert.equal(Number(sql(`SELECT balance FROM app_open_vote.credit_accounts
+      WHERE user_id='${uuidCreator}'`)),beforeInvite-quote.body.standard/2);
+    assert.equal(sql(`SELECT count(*) FROM app_open_vote.voter_registry
+      WHERE election_id='${inviteElectionId}' AND invited_at IS NOT NULL`),"1");
+    assert.equal(sql(`SELECT count(*) FROM app_open_vote.voter_registry
+      WHERE election_id='${inviteElectionId}' AND token_hash IS NOT NULL`),"1",
+      "definite failure must restore unused credentials");
+    const sentVoterId=sql(`SELECT id::text FROM app_open_vote.voter_registry
+      WHERE election_id='${inviteElectionId}' AND invited_at IS NOT NULL`).trim();
+    const resend=()=>request(`/api/elections/${inviteElectionId}/participants/${sentVoterId}/resend`,{
+      method:"POST",headers:hdr(creatorCookie,true),body:JSON.stringify({format:"compact",smsTitle:"재발송 시험"})});
+    const resendQueued=await resend();
+    assert.equal(resendQueued.status,202,JSON.stringify(resendQueued.body));
+    assert.equal(resendQueued.body.queued,1);
+    const balanceBeforeUnknown=Number(sql(`SELECT balance FROM app_open_vote.credit_accounts
+      WHERE user_id='${uuidCreator}'`));
+    const smsUnknown=await processOneSmsJob(invitePool,async()=>{throw Error("provider timeout");});
+    assert.equal(smsUnknown?.state,"unknown");
+    assert.equal(Number(sql(`SELECT balance FROM app_open_vote.credit_accounts
+      WHERE user_id='${uuidCreator}'`)),balanceBeforeUnknown);
+    assert.equal((await resend()).status,409,"unconfirmed SMS must block auto-resend");
+    assert.equal(await processOneSmsJob(invitePool,async()=>{throw Error("never retry");}),null);
+    assert.equal(sql(`SELECT count(*) FROM app_open_vote.sms_dispatches
+      WHERE election_id='${inviteElectionId}' AND state='unknown'`),"1");
+  } finally {
+    await invitePool.end();
+    delete process.env.VOTE_AWS_SMS_OUTBOX_KEY;
+  }
   // 권한 변경은 캐시/쿠키만 믿지 않고 최신 DB 회원 역할로 판정한다.
   sql(`UPDATE app_open_vote.members SET role='admin' WHERE auth_user_id='${uuidOther}'`);
   const memberListDenied=await request("/api/admin/members",{headers:hdr(creatorCookie)});
@@ -572,7 +760,7 @@ try {
   const revoked=await request(`/api/elections/${auditId}/participants`,{headers:hdr(otherCookie)});
   assert.equal(revoked.status,401,JSON.stringify(revoked.body));
 
-  console.log("PASS local Next AWS cookies + elections + anonymous link/code vote + rate limits + closed-only reports + admin member read + audited cast/seals/OTP + member session cast + legacy API isolation + idempotent admin credits");
+  console.log("PASS local Next AWS cookies + elections + anonymous link/code vote + rate limits + closed-only reports + admin member read + audited cast/seals/OTP + member session cast + legacy API isolation + idempotent admin credits + OTP outbox fake worker");
 } catch(error) {
   console.error(String(error?.stack??error).slice(0,2500));
   console.error("NEXT LOG TAIL",output.slice(-2000));
