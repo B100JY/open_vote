@@ -19,6 +19,7 @@ export function isMigratedAwsApi(pathname: string, method: string): boolean {
   if (["/api/vote/email/request","/api/vote/email/verify","/api/vote/email/logout"].includes(pathname))
     return method === "POST";
   if (pathname === "/api/credits" || pathname === "/api/admin/members") return method === "GET";
+  if (pathname === "/api/contacts") return ["GET","POST","PATCH","DELETE"].includes(method);
   if (pathname === "/api/admin/credits/grant") return method === "POST";
   if (pathname === "/api/elections/public-summary") return method === "GET";
   if (pathname === "/api/elections") return method === "GET" || method === "POST";

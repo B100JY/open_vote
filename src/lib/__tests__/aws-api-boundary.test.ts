@@ -25,6 +25,7 @@ test("AWS 모드에는 보호된 선거·기표·관리 API의 정확한 메서�
     ["/api/vote/otp", "POST"], ["/api/vote", "POST"],
     ["/api/vote/resend", "POST"], ["/api/vote/objection", "POST"],
     ["/api/admin/members", "GET"], ["/api/admin/credits/grant", "POST"],
+    ["/api/contacts","GET"], ["/api/contacts","POST"], ["/api/contacts","PATCH"], ["/api/contacts","DELETE"],
     [election + "/sms-title", "PATCH"], [election + "/receipt-bundle", "POST"],
     [election + "/participants/sms-invite", "GET"],
     [election + "/participants/sms-invite", "POST"], ["/api/auth/status", "GET"],

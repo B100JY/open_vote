@@ -848,6 +848,55 @@ try {
     WHERE election_id='${emailId}'`),"0");
   assert.equal(sql(`SELECT count(*) FROM app_open_vote.elections WHERE id='${emailId}'`),"0");
 
+  // 독립 연락처/그룹: 소유자 격리·일괄 저장·원자 변경·자기 것만 삭제.
+  const contactApi="/api/contacts";
+  const contactsDenied=await request(contactApi);
+  assert.equal(contactsDenied.status,401,JSON.stringify(contactsDenied.body));
+  const madeGroup=await request(contactApi,{
+    method:"POST",headers:hdr(creatorCookie,true),
+    body:JSON.stringify({kind:"group",name:"합성 교대조"}),
+  });
+  assert.equal(madeGroup.status,200,JSON.stringify(madeGroup.body));
+  const groupId=madeGroup.body.group.id;
+  const foreignGroup=await request(contactApi,{
+    method:"PATCH",headers:hdr(otherCookie,true),
+    body:JSON.stringify({contactId:"11111111-1111-4111-8111-111111111111",groupId,assigned:true}),
+  });
+  assert.equal(foreignGroup.status,404,JSON.stringify(foreignGroup.body));
+  const savedContact=await request(contactApi,{
+    method:"POST",headers:hdr(creatorCookie,true),
+    body:JSON.stringify({contacts:[{name:"가상 담당자",phone:"01088887777",groupIds:[groupId]}]}),
+  });
+  assert.equal(savedContact.status,200,JSON.stringify(savedContact.body));
+  assert.equal(savedContact.body.saved,1);
+  const ownedContacts=await request(contactApi,{headers:hdr(creatorCookie)});
+  assert.equal(ownedContacts.status,200,JSON.stringify(ownedContacts.body));
+  const contact=ownedContacts.body.contacts.find(c=>c.phone==="01088887777");
+  assert.deepEqual(contact.groupIds,[groupId]);
+  const othersContacts=await request(contactApi,{headers:hdr(otherCookie)});
+  assert.equal(othersContacts.status,200);
+  assert.ok(!othersContacts.body.contacts.some(c=>c.id===contact.id));
+  const foreignRemove=await request(contactApi,{
+    method:"DELETE",headers:hdr(otherCookie,true),
+    body:JSON.stringify({kind:"contact",id:contact.id}),
+  });
+  assert.equal(foreignRemove.status,200);
+  assert.equal(sql(`SELECT count(*) FROM app_open_vote.contacts WHERE id='${contact.id}'`),"1");
+  const removeGroup=await request(contactApi,{
+    method:"DELETE",headers:hdr(creatorCookie,true),
+    body:JSON.stringify({kind:"group",id:groupId}),
+  });
+  assert.equal(removeGroup.status,200,JSON.stringify(removeGroup.body));
+  const cleanedContacts=await request(contactApi,{headers:hdr(creatorCookie)});
+  assert.equal(cleanedContacts.status,200);
+  assert.deepEqual(cleanedContacts.body.contacts.find(c=>c.id===contact.id).groupIds,[]);
+  const removeContact=await request(contactApi,{
+    method:"DELETE",headers:hdr(creatorCookie,true),
+    body:JSON.stringify({kind:"contact",id:contact.id}),
+  });
+  assert.equal(removeContact.status,200);
+  assert.equal(sql(`SELECT count(*) FROM app_open_vote.contacts WHERE id='${contact.id}'`),"0");
+
   // 권한 변경은 캐시/쿠키만 믿지 않고 최신 DB 회원 역할로 판정한다.
   sql(`UPDATE app_open_vote.members SET role='admin' WHERE auth_user_id='${uuidOther}'`);
   const memberListDenied=await request("/api/admin/members",{headers:hdr(creatorCookie)});

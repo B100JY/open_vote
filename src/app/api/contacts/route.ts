@@ -1,3 +1,5 @@
+import { getAwsBackendMode } from "@/lib/aws/backend-mode";
+import { awsContactsGet,awsContactsPost,awsContactsPatch,awsContactsDelete } from "@/lib/aws/contacts";
 import { NextResponse } from "next/server";
 import { requireVoteCreator } from "@/lib/supabase/auth";
 import { getServiceDbSupabase } from "@/lib/supabase/server";
@@ -5,6 +7,7 @@ import { jsonError } from "@/lib/api-response";
 export const dynamic = "force-dynamic";
 const uuid = /^[a-f0-9-]{36}$/i;
 export async function GET(request: Request) {
+  if(getAwsBackendMode()!=="legacy")return awsContactsGet(request);
   const auth = await requireVoteCreator(request);
   if (!auth.ok) return jsonError(auth.message, auth.status);
   const db = getServiceDbSupabase(),
@@ -66,6 +69,7 @@ export async function GET(request: Request) {
   );
 }
 export async function POST(request: Request) {
+  if(getAwsBackendMode()!=="legacy")return awsContactsPost(request);
   const auth = await requireVoteCreator(request);
   if (!auth.ok) return jsonError(auth.message, auth.status);
   const body = await request.json().catch(() => null);
@@ -167,6 +171,7 @@ export async function POST(request: Request) {
  * entire set of memberships (important for fast multi-select editing).
  */
 export async function PATCH(request: Request) {
+  if(getAwsBackendMode()!=="legacy")return awsContactsPatch(request);
   const auth = await requireVoteCreator(request);
   if (!auth.ok) return jsonError(auth.message, auth.status);
   const body = await request.json().catch(() => null);
@@ -209,6 +214,7 @@ export async function PATCH(request: Request) {
 }
 
 export async function DELETE(request: Request) {
+  if(getAwsBackendMode()!=="legacy")return awsContactsDelete(request);
   const auth = await requireVoteCreator(request);
   if (!auth.ok) return jsonError(auth.message, auth.status);
   const b = await request.json().catch(() => null);
