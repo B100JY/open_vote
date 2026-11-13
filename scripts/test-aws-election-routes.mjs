@@ -115,6 +115,13 @@ try {
   const cookie=async (token)=> (await serializeSignedCookie(
     "better-auth.session_token",token,secret,{httpOnly:true,path:"/"}
   )).split(";")[0];
+  const blockedLegacy=await request("/api/auth/login", { method:"POST",
+    headers:{"Content-Type":"application/json"}, body:JSON.stringify({}) });
+  assert.equal(blockedLegacy.status,503,JSON.stringify(blockedLegacy.body));
+  assert.equal(blockedLegacy.body.error,"aws_route_not_migrated");
+  const blockedApi=await request("/api/admin/credits/grant",{
+    method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({})});
+  assert.equal(blockedApi.status,503,JSON.stringify(blockedApi.body));
   const creatorCookie=await cookie("local-opaque-session-001");
   const otherCookie=await cookie("local-opaque-session-002");
   const hdr=(cookieValue, mutation=false)=>({
@@ -305,6 +312,153 @@ try {
   assert.equal(sql(`SELECT count(*) FROM app_open_vote.audit_logs WHERE election_id='${auditId}'
     AND event_type='voter_registry_created'`),"1");
 
+  // 감사 v1 선거는 일반 기표를 거부하며 독립 audit_cast와 서명 영수증만 허용한다.
+  const auditAnon=await request(`/api/elections/${auditId}/audit`);
+  assert.equal(auditAnon.status,403,JSON.stringify(auditAnon.body));
+  const auditSetupUnauthorized=await request(`/api/elections/${auditId}/audit`,{
+    method:"POST",headers:hdr(otherCookie,true),body:"{}"});
+  assert.equal(auditSetupUnauthorized.status,403,JSON.stringify(auditSetupUnauthorized.body));
+  const auditSetup=await request(`/api/elections/${auditId}/audit`,{
+    method:"POST",headers:hdr(creatorCookie,true),body:"{}"});
+  assert.equal(auditSetup.status,200,JSON.stringify(auditSetup.body));
+  assert.match(auditSetup.body.manifest.signature,/^[a-f0-9]{128}$/);
+  const auditStarted=await request(`/api/elections/${auditId}`,{
+    method:"PATCH",headers:hdr(creatorCookie,true),body:JSON.stringify({status:"active"})});
+  assert.equal(auditStarted.status,200,JSON.stringify(auditStarted.body));
+  const initialAudit=await request(`/api/elections/${auditId}/audit`,{headers:hdr(creatorCookie)});
+  assert.equal(initialAudit.status,200,JSON.stringify(initialAudit.body));
+  assert.equal(initialAudit.body.height,0);
+  const auditManifestHash=initialAudit.body.manifestHash;
+  const auditToken="local-only-synthetic-audited-token";
+  const auditedVoter=sql(`SELECT id::text FROM app_open_vote.voter_registry
+    WHERE election_id='${auditId}' LIMIT 1`).trim();
+  sql(`UPDATE app_open_vote.voter_registry SET token_hash=
+    encode(extensions.digest('${auditToken}','sha256'),'hex')
+    WHERE id='${auditedVoter}'`);
+  const balanceBeforeOtp=sql(`SELECT balance FROM app_open_vote.credit_accounts
+    WHERE user_id='${uuidCreator}'`);
+  const disabledOtp=await request("/api/vote/otp",{
+    method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({token:auditToken,action:"request"})});
+  assert.equal(disabledOtp.status,503,JSON.stringify(disabledOtp.body));
+  assert.equal(sql(`SELECT balance FROM app_open_vote.credit_accounts
+    WHERE user_id='${uuidCreator}'`),balanceBeforeOtp);
+  // 임시 DB에 안전하게 준비한 합성 OTP의 확인/재요청: 실제 문자발송·과금 없음.
+  const otpChallenge="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const otpCode="123456", otpGrant="4".repeat(64);
+  const otpHash=createHash("sha256").update(`${otpChallenge}:${otpCode}`).digest("hex");
+  sql(`INSERT INTO app_open_vote.audit_otp
+    (registry_id,challenge,code_hash,expires_at,sent_at,sends,ready,consumed)
+    VALUES ('${auditedVoter}','${otpChallenge}','${otpHash}',now()+interval '5 minutes',now(),1,true,false)`);
+  const verifyOtp=()=>request("/api/vote/otp",{method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({token:auditToken,action:"verify",challenge:otpChallenge,
+      otp:otpCode,grant:otpGrant})});
+  let otpVerified=await verifyOtp();
+  assert.equal(otpVerified.status,200,JSON.stringify(otpVerified.body));
+  assert.equal(otpVerified.body.grant,otpGrant);
+  otpVerified=await verifyOtp();
+  assert.equal(otpVerified.status,200,"same grant confirmation must be idempotent");
+  const otpDenied=await request("/api/vote/otp",{method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({token:auditToken,action:"verify",challenge:otpChallenge,
+      otp:otpCode,grant:"5".repeat(64)})});
+  assert.equal(otpDenied.status,403,JSON.stringify(otpDenied.body));
+  const auditReceipt="c".repeat(64), auditCommit="d".repeat(64);
+  const auditedBody={
+    token:auditToken,selection:{choices:["a"]},receiptHash:auditReceipt,
+    commitment:auditCommit,manifestHash:auditManifestHash,
+  };
+  const genericAuditVote=await request("/api/vote/link",{
+    method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({token:auditToken,selection:{choices:["a"]},receiptHash:auditReceipt})});
+  assert.equal(genericAuditVote.status,500,"regular cast must not bypass audit guard");
+  assert.equal(sql(`SELECT count(*) FROM app_open_vote.ballots WHERE election_id='${auditId}'`),"0");
+  let auditedCast=await request("/api/vote/audit",{
+    method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(auditedBody)});
+  assert.equal(auditedCast.status,200,JSON.stringify(auditedCast.body));
+  assert.equal(auditedCast.body.success,true);
+  assert.equal(auditedCast.body.receiptHash,auditReceipt);
+  assert.equal(auditedCast.body.audit.witness.payload.payload.commitment,auditCommit);
+  assert.match(auditedCast.body.audit.witness.signature,/^[a-f0-9]{128}$/);
+  assert.equal(sql(`SELECT count(*) FROM app_open_vote.audit_seals
+    WHERE election_id='${auditId}' AND index=1`),"1");
+  const auditRepeat=await request("/api/vote/audit",{
+    method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(auditedBody)});
+  assert.equal(auditRepeat.status,200,JSON.stringify(auditRepeat.body));
+  assert.equal(auditRepeat.body.success,false);
+  assert.equal(auditRepeat.body.existingPublicEvent,true);
+  const otherCommit={...auditedBody,commitment:"e".repeat(64)};
+  const auditedDuplicate=await request("/api/vote/audit",{
+    method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(otherCommit)});
+  assert.equal(auditedDuplicate.status,409,JSON.stringify(auditedDuplicate.body));
+  assert.equal(sql(`SELECT count(*) FROM app_open_vote.ballots WHERE election_id='${auditId}'`),"1");
+  assert.equal(sql(`SELECT count(*) FROM app_open_vote.audit_events WHERE election_id='${auditId}'`),"1");
+  const publicAuditHit=await request(`/api/elections/${auditId}/audit?commitment=${auditCommit}`,{
+    headers:hdr(creatorCookie)});
+  assert.equal(publicAuditHit.status,200,JSON.stringify(publicAuditHit.body));
+  assert.equal(publicAuditHit.body.witness.signature,auditedCast.body.audit.witness.signature);
+  const auditPendingBundle=await request(`/api/elections/${auditId}/audit?bundle=1`,{
+    headers:hdr(creatorCookie)});
+  assert.equal(auditPendingBundle.status,503,"audit bundle before closing must fail");
+  const auditClosed=await request(`/api/elections/${auditId}`,{
+    method:"PATCH",headers:hdr(creatorCookie,true),body:JSON.stringify({status:"closed"})});
+  assert.equal(auditClosed.status,200,JSON.stringify(auditClosed.body));
+  const auditFinalBundle=await request(`/api/elections/${auditId}/audit?bundle=1`,{
+    headers:hdr(creatorCookie)});
+  assert.equal(auditFinalBundle.status,200,JSON.stringify(auditFinalBundle.body));
+  assert.ok(Array.isArray(auditFinalBundle.body.events));
+  assert.equal(auditFinalBundle.body.events.at(-1).kind,"final");
+  assert.ok(auditFinalBundle.body.report.every(x=>x.status!=="FAIL"),
+    JSON.stringify(auditFinalBundle.body.report));
+
+  // 쿠키 기반 member_session 선거: 검증된 모아이투표 계정 UUID와 명부 UUID를 정확히 대조.
+  const memberCreated=await request("/api/elections",{
+    method:"POST",headers:hdr(creatorCookie,true),
+    body:JSON.stringify({ ...createBody,name:"합성 회원 인증 선거",
+      voters:[{phone:"01012340004",name:"합성 회원"}],enableAudit:false }),
+  });
+  assert.equal(memberCreated.status,200,JSON.stringify(memberCreated.body));
+  const memberId=memberCreated.body.election.id;
+  sql(`UPDATE app_open_vote.elections SET auth_mode='member_session' WHERE id='${memberId}';
+       UPDATE app_open_vote.voter_registry SET auth_user_id='${uuidCreator}'
+       WHERE election_id='${memberId}';`);
+  const memberActive=await request(`/api/elections/${memberId}`,{
+    method:"PATCH",headers:hdr(creatorCookie,true),body:JSON.stringify({status:"active"})});
+  assert.equal(memberActive.status,200,JSON.stringify(memberActive.body));
+  const memberBody=JSON.stringify({
+    electionId:memberId,selection:{choices:["a"]},receiptHash:"f".repeat(64),
+  });
+  const crossSite=await request("/api/vote",{
+    method:"POST",headers:{"Content-Type":"application/json",Cookie:creatorCookie,
+      Origin:"https://evil.invalid"},body:memberBody});
+  assert.equal(crossSite.status,403,JSON.stringify(crossSite.body));
+  const anonymousMember=await request("/api/vote",{
+    method:"POST",headers:{"Content-Type":"application/json",Origin:origin},body:memberBody});
+  assert.equal(anonymousMember.status,401,JSON.stringify(anonymousMember.body));
+  const memberVote=()=>request("/api/vote",{
+    method:"POST",headers:hdr(creatorCookie,true),body:memberBody});
+  let castMember=await memberVote();
+  assert.equal(castMember.status,200,JSON.stringify(castMember.body));
+  assert.equal(castMember.body.receiptHash,"f".repeat(64));
+  castMember=await memberVote();
+  assert.equal(castMember.status,409,JSON.stringify(castMember.body));
+  assert.equal(sql(`SELECT count(*) FROM app_open_vote.ballots WHERE election_id='${memberId}'`),"1");
+
+  const emailCreated=await request("/api/elections",{
+    method:"POST",headers:hdr(creatorCookie,true),
+    body:JSON.stringify({ ...createBody,name:"합성 이메일 인증 선거",
+      voters:[{email:"one@example.invalid",name:"합성 이메일"}],enableAudit:false }),
+  });
+  assert.equal(emailCreated.status,200,JSON.stringify(emailCreated.body));
+  assert.equal(emailCreated.body.election.auth_mode,"email_link");
+  const emailVote=await request("/api/vote",{method:"POST",
+    headers:hdr(creatorCookie,true),
+    body:JSON.stringify({electionId:emailCreated.body.election.id,
+      selection:{choices:["a"]},receiptHash:"a".repeat(64)})});
+  assert.equal(emailVote.status,503,"email-matching is not independent identity proof");
+  assert.equal(emailVote.body.error,"email_auth_unavailable");
+
   // 권한 변경은 캐시/쿠키만 믿지 않고 최신 DB 회원 역할로 판정한다.
   sql(`UPDATE app_open_vote.members SET role='admin' WHERE auth_user_id='${uuidOther}'`);
   const memberListDenied=await request("/api/admin/members",{headers:hdr(creatorCookie)});
@@ -322,7 +476,7 @@ try {
   const revoked=await request(`/api/elections/${auditId}/participants`,{headers:hdr(otherCookie)});
   assert.equal(revoked.status,401,JSON.stringify(revoked.body));
 
-  console.log("PASS local Next AWS cookies + elections + anonymous link/code vote + rate limits + closed-only reports + admin member read");
+  console.log("PASS local Next AWS cookies + elections + anonymous link/code vote + rate limits + closed-only reports + admin member read + audited cast/seals/OTP + member session cast + legacy API isolation");
 } catch(error) {
   console.error(String(error?.stack??error).slice(0,2500));
   console.error("NEXT LOG TAIL",output.slice(-2000));
