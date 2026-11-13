@@ -1,3 +1,4 @@
+import { readAwsEmailSession } from "./email-voter";
 import "server-only";
 import { getAwsPool } from "./db";
 import { getAwsRequestMember } from "./request-member";
@@ -24,11 +25,6 @@ export async function castAwsSessionVote(
     return { ok: false, status: 403, error: "election_not_found",
       message: "선거 정보를 찾을 수 없습니다." };
   }
-  const member = await getAwsRequestMember(request);
-  if (!member) {
-    return { ok: false, status: 401, error: "unauthorized",
-      message: "로그인이 필요합니다." };
-  }
   const { rows } = await getAwsPool().query<{ auth_mode: string; audit_version: number }>(
     "SELECT auth_mode,audit_version FROM app_open_vote.elections WHERE id=$1::uuid",
     [electionId],
@@ -43,12 +39,29 @@ export async function castAwsSessionVote(
       message: "이 투표는 문자로 받은 개별 링크로만 참여할 수 있습니다." };
   }
   if (election.auth_mode === "email_link") {
-    return { ok: false, status: 503, error: "email_auth_unavailable",
-      message: "이메일 유권자 인증 이전이 완료되지 않았습니다." };
+    const session = await readAwsEmailSession(request, electionId);
+    if (!session) {
+      return { ok: false, status: 401, error: "unauthorized",
+        message: "이메일 인증 링크로 먼저 본인 확인을 해주세요." };
+    }
+    if (election.audit_version === 1) {
+      return { ok: false, status: 409, error: "audit_required",
+        message: "감사 선거는 서명 확인증 접수 경로를 이용해주세요." };
+    }
+    const { rows: cast } = await getAwsPool().query<{ result: VoteResult }>(
+      `SELECT app_open_vote.cast_ballot_internal($1::uuid,$2::uuid,NULL,$3::jsonb,$4::text) AS result`,
+      [electionId, session.registryId, JSON.stringify(selection), receiptHash],
+    );
+    return { ok:true, result:cast[0]?.result ?? null };
   }
   if (election.auth_mode !== "member_session") {
     return { ok: false, status: 403, error: "auth_mode_mismatch",
       message: "지원하지 않는 투표 인증 방식입니다." };
+  }
+  const member = await getAwsRequestMember(request);
+  if (!member) {
+    return { ok: false, status: 401, error: "unauthorized",
+      message: "로그인이 필요합니다." };
   }
   if (election.audit_version === 1) {
     return { ok: false, status: 409, error: "audit_required",

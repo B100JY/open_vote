@@ -1,3 +1,4 @@
+import { readAwsEmailSession } from "@/lib/aws/email-voter";
 import { getAwsBackendMode } from "@/lib/aws/backend-mode";
 import { getAwsPool } from "@/lib/aws/db";
 import { ELECTION_UUID } from "@/lib/aws/election-store";
@@ -69,7 +70,8 @@ async function getAwsAuditResponse(request: Request, id: string) {
     const member = request.headers.has("cookie") ? await getAwsRequestMember(request) : null;
     const actor = member
       ? { userId: member.authUserId, isAdmin: member.member.role === "admin" } : null;
-    if (!awsCanViewPrivate(request, { id, ...election }, actor))
+    if (!awsCanViewPrivate(request, { id, ...election }, actor) &&
+        !await readAwsEmailSession(request,id))
       return NextResponse.json({
         message: "문자로 받은 투표 링크를 열거나 투표 코드를 입력해주세요.",
         error: "vote_access_required",

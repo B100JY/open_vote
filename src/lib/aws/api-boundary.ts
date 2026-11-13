@@ -15,6 +15,9 @@ export function isMigratedAwsApi(pathname: string, method: string): boolean {
   }
   if (pathname === "/api/aws-auth" || pathname.startsWith("/api/aws-auth/")) return true;
   if (pathname === "/api/auth/me") return method === "GET" || method === "PATCH";
+  if (pathname === "/api/auth/status") return method === "GET";
+  if (["/api/vote/email/request","/api/vote/email/verify","/api/vote/email/logout"].includes(pathname))
+    return method === "POST";
   if (pathname === "/api/credits" || pathname === "/api/admin/members") return method === "GET";
   if (pathname === "/api/admin/credits/grant") return method === "POST";
   if (pathname === "/api/elections/public-summary") return method === "GET";
@@ -24,6 +27,8 @@ export function isMigratedAwsApi(pathname: string, method: string): boolean {
     "/api/vote/code/status"].includes(pathname)) return method === "POST";
   if (invitePath.test(pathname)) return method === "GET" || method === "POST";
   if (resendPath.test(pathname)) return method === "POST";
+  const emailInvitePath = new RegExp(`^/api/elections/${uuid}/participants/invite$`);
+  if (emailInvitePath.test(pathname)) return method === "POST";
   const match = pathname.match(electionPath);
   if (!match) return false;
   switch (match[1]) {

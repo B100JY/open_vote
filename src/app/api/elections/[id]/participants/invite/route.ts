@@ -1,3 +1,8 @@
+import { getAwsBackendMode } from "@/lib/aws/backend-mode";
+import { requireElectionActor, canActorManageElection } from "@/lib/aws/election-authority";
+import { getAwsPool } from "@/lib/aws/db";
+import { ELECTION_UUID } from "@/lib/aws/election-store";
+import { queueAwsEmailVoter } from "@/lib/aws/email-voter";
 import { NextResponse } from "next/server";
 import { jsonError } from "@/lib/api-response";
 import { canManageElection, requireVoteCreator } from "@/lib/supabase/auth";
@@ -11,6 +16,32 @@ export async function POST(
   context: { params: Promise<{ id: string }> },
 ) {
   try {
+    if(getAwsBackendMode()!=="legacy"){
+      const actor=await requireElectionActor(request,{mutation:true});
+      if(!actor.ok)return jsonError(actor.message,actor.status,actor.error);
+      const {id}=await context.params;
+      if(!ELECTION_UUID.test(id))return jsonError("선거를 찾을 수 없습니다.",404);
+      const {rows:elections}=await getAwsPool().query<{created_by:string|null;auth_mode:string}>(
+        "SELECT created_by::text,auth_mode FROM app_open_vote.elections WHERE id=$1::uuid",[id]);
+      if(!elections[0]||!canActorManageElection(actor,elections[0].created_by))
+        return jsonError("이 선거의 이메일을 보낼 권한이 없습니다.",403);
+      if(elections[0].auth_mode!=="email_link")return jsonError("이메일 선거가 아닙니다.",400);
+      const {rows:targets}=await getAwsPool().query<{email:string}>(
+        `SELECT email FROM app_open_vote.voter_registry
+          WHERE election_id=$1::uuid AND NOT has_voted AND email IS NOT NULL ORDER BY id LIMIT 101`,
+        [id]);
+      if(targets.length>100)return jsonError("한 번에 최대 100명의 이메일을 접수할 수 있습니다.",400);
+      const baseUrl=process.env.VOTE_LINK_BASE_URL||process.env.NEXT_PUBLIC_APP_URL||new URL(request.url).origin;
+      let queued=0,failed=0;
+      for(const target of targets){
+        const result=await queueAwsEmailVoter(id,target.email,baseUrl);
+        if(result.ok&&result.queued)queued++;
+        else if(!result.ok)failed++;
+      }
+      return NextResponse.json({queued,sent:0,failed,
+        message:"인증 이메일 발송 대기열에 접수되었습니다. 실제 전송과는 다릅니다."},
+        {status:202,headers:{"Cache-Control":"private, no-store"}});
+    }
     const auth = await requireVoteCreator(request);
     if (!auth.ok) {
       return jsonError(auth.message, auth.status, auth.error);

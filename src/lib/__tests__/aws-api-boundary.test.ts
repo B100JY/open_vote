@@ -19,13 +19,15 @@ test("AWS 모드에는 보호된 선거·기표·관리 API의 정확한 메서�
     [election, "PATCH"], [election + "/participants", "GET"],
     [election + "/audit", "POST"], [election + "/results", "GET"],
     [election + "/ledger", "GET"], [election + "/stats", "GET"],
-    [election + "/lifecycle", "POST"],
+    [election + "/lifecycle", "POST"], [election + "/participants/invite", "POST"],
     ["/api/vote/link", "GET"], ["/api/vote/code", "POST"],
     ["/api/vote/code/status", "POST"], ["/api/vote/audit", "POST"],
     ["/api/vote/otp", "POST"], ["/api/vote", "POST"],
     ["/api/admin/members", "GET"], ["/api/admin/credits/grant", "POST"],
     [election + "/participants/sms-invite", "GET"],
-    [election + "/participants/sms-invite", "POST"],
+    [election + "/participants/sms-invite", "POST"], ["/api/auth/status", "GET"],
+    ["/api/vote/email/request", "POST"], ["/api/vote/email/verify", "POST"],
+    ["/api/vote/email/logout", "POST"],
     [election + "/participants/" + "22222222-2222-4222-8222-222222222222" + "/resend", "POST"],
   ]) {
     assert.equal(isMigratedAwsApi(path, method), true, path + ":" + method);
@@ -39,8 +41,8 @@ test("미완료 API는 AWS에서 fail-closed, 인증 설정 불일치는 제공�
     ["/api/vote/resend", "POST"], ["/api/vote/objection", "POST"],
     ["/api/admin/credits/grant", "GET"], ["/api/admin/members", "POST"],
     ["/api/elections", "DELETE"], [election + "/audit", "DELETE"],
-    [election + "/participants/invite", "POST"],
-    [election + "/participants/123/resend", "POST"],
+    [election + "/participants/invite", "GET"], ["/api/vote/email/verify", "GET"],
+    ["/api/auth/status", "POST"], [election + "/participants/123/resend", "POST"],
     ["/api/cron/purge-trash", "GET"], ["/api/v1/elections", "POST"],
     ["/api/vote/code", "GET"], ["/api/vote/otp", "GET"],
   ]) {

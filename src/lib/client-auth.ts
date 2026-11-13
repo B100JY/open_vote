@@ -43,14 +43,15 @@ async function getAwsAuthClient(): Promise<AwsClient> {
 }
 
 /** 이 메서드는 기존 유권자 이메일 인증용이 아닌 관리자·생성자 UI의 로그인만 다룬다. */
-export async function signInMemberWithGoogle(): Promise<void> {
+export async function signInMemberWithGoogle(callbackPath = "/admin"): Promise<void> {
   const mode = await getClientAuthMode();
   // 레거시 UI는 기존 <a href="/api/auth/google/start"> 링크를 그대로 사용한다.
   if (mode !== "aws") throw new Error("AWS_AUTH_NOT_SELECTED");
   const client = await getAwsAuthClient();
   const result = await client.signIn.social({
     provider: "google",
-    callbackURL: window.location.origin + "/admin",
+    callbackURL: window.location.origin +
+      (callbackPath.startsWith("/") && !callbackPath.startsWith("//") ? callbackPath : "/admin"),
   });
   if (result.error) throw new Error("GOOGLE_LOGIN_FAILED");
 }

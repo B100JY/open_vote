@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { serializeSignedCookie } from "better-call";
 import pg from "pg";
 import { processOneSmsJob } from "./aws-sms-worker.mjs";
+import { processOneEmailJob } from "./aws-email-worker.mjs";
 
 const root = await mkdtemp(join(tmpdir(), "moai-aws-routes-"));
 const bin = process.env.PG_TEST_BIN ?? "C:/Program Files/PostgreSQL/17/bin";
@@ -56,6 +57,8 @@ async function initDb() {
   sql(creditMigration); // 재적용 멱등성
   const outboxSql=await readFile("db/aws-incremental/20261113_sms_outbox.sql","utf8");
   sql(outboxSql);sql(outboxSql);
+  const emailSql=await readFile("db/aws-incremental/20261113_email_voter_ses.sql","utf8");
+  sql(emailSql);sql(emailSql);
   assert.equal(sql("SET ROLE open_vote_app; SELECT count(*) FROM app_open_vote.admin_credit_requests;"),"0");
   assert.equal(sql("SELECT has_table_privilege('open_vote_app','app_open_vote.admin_credit_requests','INSERT');"),"t");
   assert.equal(sql("SELECT has_table_privilege('open_vote_app','app_open_vote.admin_credit_requests','UPDATE');"),"f");
@@ -103,6 +106,8 @@ try {
     OPENVOTE_CODE_PEPPER:"local-only-voter-view-pepper-1234567890",
     VOTE_AWS_SMS_QUEUE_ENABLED:"true",
     VOTE_AWS_SMS_OUTBOX_KEY:"ab".repeat(32),
+    VOTE_AWS_EMAIL_QUEUE_ENABLED:"true",
+    VOTE_AWS_EMAIL_OUTBOX_KEY:"ce".repeat(32),
     MOAI_OTP_TEMPLATE:"synthetic-otp-only",
     GOOGLE_OAUTH_CLIENT_ID:"local-only-google-client-id",
     GOOGLE_OAUTH_CLIENT_SECRET:"local-only-google-client-secret",
@@ -468,12 +473,121 @@ try {
   });
   assert.equal(emailCreated.status,200,JSON.stringify(emailCreated.body));
   assert.equal(emailCreated.body.election.auth_mode,"email_link");
-  const emailVote=await request("/api/vote",{method:"POST",
-    headers:hdr(creatorCookie,true),
-    body:JSON.stringify({electionId:emailCreated.body.election.id,
-      selection:{choices:["a"]},receiptHash:"a".repeat(64)})});
-  assert.equal(emailVote.status,503,"email-matching is not independent identity proof");
-  assert.equal(emailVote.body.error,"email_auth_unavailable");
+  const emailId=emailCreated.body.election.id;
+  const emailStarted=await request(`/api/elections/${emailId}`,{
+    method:"PATCH",headers:hdr(creatorCookie,true),
+    body:JSON.stringify({status:"active"}),
+  });
+  assert.equal(emailStarted.status,200,JSON.stringify(emailStarted.body));
+  const emailBallot={electionId:emailId,selection:{choices:["a"]},receiptHash:"a".repeat(64)};
+  const emailVoteDenied=await request("/api/vote",{
+    method:"POST",headers:hdr(creatorCookie,true),body:JSON.stringify(emailBallot),
+  });
+  assert.equal(emailVoteDenied.status,401,"matching member email alone must not authorize voting");
+  const emailRequest=(address)=>request("/api/vote/email/request",{
+    method:"POST",headers:{"Content-Type":"application/json",Origin:origin},
+    body:JSON.stringify({electionId:emailId,email:address}),
+  });
+  const unknownEmail=await emailRequest("unknown@example.invalid");
+  assert.equal(unknownEmail.status,202,JSON.stringify(unknownEmail.body));
+  const requestedEmail=await emailRequest("one@example.invalid");
+  assert.equal(requestedEmail.status,202,JSON.stringify(requestedEmail.body));
+  assert.deepEqual(requestedEmail.body,unknownEmail.body,"roster must not be enumerable");
+  const pendingEmail=await emailRequest("one@example.invalid");
+  assert.equal(pendingEmail.status,202,JSON.stringify(pendingEmail.body));
+  const emailLinkCount=sql(`SELECT count(*) FROM app_open_vote.aws_email_magic_links
+    WHERE election_id='${emailId}'`);
+  assert.equal(emailLinkCount,"1");
+  const beforeDelivery=await request("/api/auth/status?electionId="+emailId);
+  assert.equal(beforeDelivery.status,401);
+  const emailPool=new pg.Pool({connectionString:env.DATABASE_URL,ssl:false});
+  process.env.VOTE_AWS_EMAIL_OUTBOX_KEY=env.VOTE_AWS_EMAIL_OUTBOX_KEY;
+  try {
+    let magicUrl="";
+    const firstDelivery=await processOneEmailJob(emailPool,async ({to,text})=>{
+      assert.equal(to,"one@example.invalid");
+      magicUrl=text.match(/https?:\/\/[^\s]+/)?.[0]??"";
+      return {accepted:true,messageId:"synthetic-ses-message-1"};
+    });
+    assert.equal(firstDelivery?.state,"accepted");
+    const parsed=new URL(magicUrl);
+    assert.equal(parsed.pathname,`/vote/${emailId}/email-verify`);
+    assert.ok(parsed.hash.startsWith("#token="));
+    const magicToken=new URLSearchParams(parsed.hash.slice(1)).get("token");
+    assert.ok(magicToken?.length>=35);
+    assert.equal(sql(`SELECT count(*) FROM app_open_vote.aws_email_magic_links
+      WHERE election_id='${emailId}' AND token_hash=encode(extensions.digest('${magicToken}','sha256'),'hex')`),"1");
+    const consume=()=>request("/api/vote/email/verify",{
+      method:"POST",headers:{"Content-Type":"application/json",Origin:origin},
+      body:JSON.stringify({electionId:emailId,token:magicToken}),
+    });
+    const verified=await consume();
+    assert.equal(verified.status,200,JSON.stringify(verified.body));
+    const emailCookie=verified.setCookie?.split(";")[0];
+    assert.ok(emailCookie?.startsWith("moai_email_"));
+    const reused=await consume();
+    assert.equal(reused.status,403,JSON.stringify(reused.body));
+    const voterStatus=await request("/api/auth/status?electionId="+emailId,{
+      headers:{Cookie:emailCookie},
+    });
+    assert.equal(voterStatus.status,200,JSON.stringify(voterStatus.body));
+    assert.equal(voterStatus.body.registered,true);
+    assert.equal(voterStatus.body.hasVoted,false);
+    const emailDetail=await request(`/api/elections/${emailId}`,{
+      headers:{Cookie:emailCookie},
+    });
+    assert.equal(emailDetail.status,200,JSON.stringify(emailDetail.body));
+    assert.equal(emailDetail.body.election.id,emailId);
+    const emailVote=()=>request("/api/vote",{
+      method:"POST",headers:{"Content-Type":"application/json",Origin:origin,Cookie:emailCookie},
+      body:JSON.stringify(emailBallot),
+    });
+    const castEmail=await emailVote();
+    assert.equal(castEmail.status,200,JSON.stringify(castEmail.body));
+    assert.equal(castEmail.body.receiptHash,emailBallot.receiptHash);
+    const duplicateEmail=await emailVote();
+    assert.equal(duplicateEmail.status,409,JSON.stringify(duplicateEmail.body));
+    assert.equal(sql(`SELECT count(*) FROM app_open_vote.ballots WHERE election_id='${emailId}'`),"1");
+    const logout=await request("/api/vote/email/logout",{
+      method:"POST",headers:{"Content-Type":"application/json",Origin:origin,Cookie:emailCookie},
+      body:JSON.stringify({electionId:emailId}),
+    });
+    assert.equal(logout.status,200,JSON.stringify(logout.body));
+    const afterLogout=await request("/api/auth/status?electionId="+emailId,{
+      headers:{Cookie:emailCookie},
+    });
+    assert.equal(afterLogout.status,401);
+    // SES 서버 응답 유실은 배송 가능성이 있어 자동 재발송 금지: 한 시간 경과 후에도 보류.
+    const uncertainElection=await request("/api/elections",{
+      method:"POST",headers:hdr(creatorCookie,true),
+      body:JSON.stringify({...createBody,name:"합성 SES 결과 불명확",
+        voters:[{email:"two@example.invalid",name:"미확정 수신자"}]}),
+    });
+    assert.equal(uncertainElection.status,200);
+    const uncertainId=uncertainElection.body.election.id;
+    const activeEmail=await request(`/api/elections/${uncertainId}`,{
+      method:"PATCH",headers:hdr(creatorCookie,true),body:JSON.stringify({status:"active"}),
+    });
+    assert.equal(activeEmail.status,200);
+    const uncertainRequest=()=>request("/api/vote/email/request",{
+      method:"POST",headers:{"Content-Type":"application/json",Origin:origin},
+      body:JSON.stringify({electionId:uncertainId,email:"two@example.invalid"}),
+    });
+    assert.equal((await uncertainRequest()).status,202);
+    const unsure=await processOneEmailJob(emailPool,async()=>{throw Error("SES timeout");});
+    assert.equal(unsure?.state,"unknown");
+    sql(`UPDATE app_open_vote.aws_email_magic_links
+      SET created_at=now()-interval '2 hours' WHERE election_id='${uncertainId}'`);
+    assert.equal((await uncertainRequest()).status,202);
+    assert.equal(sql(`SELECT count(*) FROM app_open_vote.aws_email_magic_links
+      WHERE election_id='${uncertainId}'`),"1",
+      "unknown SES delivery must block re-enqueue even after one hour");
+    assert.equal(await processOneEmailJob(emailPool,async()=>{throw Error("must not resend");}),null);
+
+  } finally {
+    await emailPool.end();
+    delete process.env.VOTE_AWS_EMAIL_OUTBOX_KEY;
+  }
 
   // 독립 outbox: 실제 provider 없이 감사 OTP 과금·실패 환불·성공 승인·불명확 보류.
   const workerPool = new pg.Pool({

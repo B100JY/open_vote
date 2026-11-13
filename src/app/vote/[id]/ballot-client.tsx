@@ -1,4 +1,5 @@
 "use client";
+import { getClientAuthMode } from "@/lib/client-auth";
 
 import Link from "next/link";
 import { PendingAuditRecovery } from "@/components/pending-audit-recovery";
@@ -19,47 +20,55 @@ type VoterStatus = {
 export function BallotClient({ electionId }: { electionId: string }) {
   const [election, setElection] = useState<Election | null>(null);
   const [accessToken, setAccessToken] = useState("");
+  const [authMode, setAuthMode] = useState<"legacy"|"aws"|null>(null);
   const [status, setStatus] = useState<VoterStatus | null>(null);
   const [checking, setChecking] = useState(true);
   const [error, setError] = useState("");
 
   useEffect(() => {
-    const supabase = getBrowserSupabase();
-    if (!supabase) {
-      setChecking(false);
-      setError("Supabase 공개 환경 변수가 설정되지 않았습니다.");
-      return;
-    }
-    const client = supabase;
-
-    async function loadAuth() {
-      const { data } = await client.auth.getSession();
-      const token = data.session?.access_token ?? "";
-      setAccessToken(token);
-
-      if (!token) {
-        setStatus(null);
+    let alive=true;
+    async function loadAuth(){
+      const mode=await getClientAuthMode();
+      if(!alive)return;
+      setAuthMode(mode);
+      if(mode==="aws"){
+        try{
+          const status=await fetchJson<VoterStatus>(`/api/auth/status?electionId=${electionId}`);
+          if(!alive)return;
+          setStatus(status);
+          setAccessToken("aws-cookie");
+          if(status.registered){
+            const detail=await fetchJson<{election:Election}>(`/api/elections/${electionId}`);
+            if(alive)setElection(detail.election);
+          }
+        }catch{
+          if(alive){setAccessToken("");setStatus(null);}
+        }
         return;
       }
-
-      const voterStatus = await fetchJson<VoterStatus>(
+      const supabase=getBrowserSupabase();
+      if(!supabase)throw Error("Supabase 공개 환경 변수가 설정되지 않았습니다.");
+      const {data}=await supabase.auth.getSession();
+      const token=data.session?.access_token??"";
+      if(!alive)return;
+      setAccessToken(token);
+      if(!token){setStatus(null);return;}
+      const status=await fetchJson<VoterStatus>(
         `/api/auth/status?electionId=${electionId}`,
-        {
-          headers: { Authorization: `Bearer ${token}` },
-        },
+        {headers:{Authorization:`Bearer ${token}`}},
       );
-      setStatus(voterStatus);
-      if (voterStatus.registered) {
-        const detail = await fetchJson<{election:Election}>(`/api/elections/${electionId}`,{headers:{Authorization:`Bearer ${token}`}});
-        setElection(detail.election);
+      if(!alive)return;
+      setStatus(status);
+      if(status.registered){
+        const detail=await fetchJson<{election:Election}>(`/api/elections/${electionId}`,
+          {headers:{Authorization:`Bearer ${token}`}});
+        if(alive)setElection(detail.election);
       }
     }
-
-    loadAuth()
-      .catch((caught) => {
-        setError(caught instanceof Error ? caught.message : "로그인 상태를 확인하지 못했습니다.");
-      })
-      .finally(() => setChecking(false));
+    void loadAuth().catch(e=>{
+      if(alive)setError(e instanceof Error?e.message:"로그인 상태를 확인하지 못했습니다.");
+    }).finally(()=>{if(alive)setChecking(false);});
+    return ()=>{alive=false;};
   }, [electionId]);
 
   if (checking) {
@@ -153,12 +162,13 @@ export function BallotClient({ electionId }: { electionId: string }) {
   return (
     <BallotSheet
       election={election}
-      credential={{ body: { electionId }, headers: { Authorization: `Bearer ${accessToken}` } }}
+      credential={{ body: { electionId },
+        headers: authMode==="aws" ? {} : { Authorization: `Bearer ${accessToken}` } }}
       notice="이메일 로그인으로 본인 확인되었습니다."
       submit={(selection, receiptHash) =>
         fetchJson<{ success: true; receiptHash: string }>("/api/vote", {
           method: "POST",
-          headers: { Authorization: `Bearer ${accessToken}` },
+          headers: authMode==="aws" ? {} : { Authorization: `Bearer ${accessToken}` },
           body: JSON.stringify({ electionId, selection, receiptHash }),
         })
       }

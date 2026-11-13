@@ -1,3 +1,4 @@
+import { readAwsEmailSession } from "./email-voter";
 import "server-only";
 
 import { createHash } from "node:crypto";
@@ -45,10 +46,16 @@ export async function resolveAwsAuditCredential(
   } else {
     if (typeof body.electionId !== "string" || !ELECTION_UUID.test(body.electionId)) return null;
     if (!isSameOriginMutation(request)) return null;
-    const member = await getAwsRequestMember(request);
-    if (!member) return null;
-    selector = "v.election_id=$1::uuid AND e.auth_mode='member_session' AND v.auth_user_id=$2::uuid";
-    args = [body.electionId, member.authUserId];
+    const session = await readAwsEmailSession(request, body.electionId);
+    if (session) {
+      selector = "v.election_id=$1::uuid AND e.auth_mode='email_link' AND v.id=$2::uuid";
+      args = [body.electionId, session.registryId];
+    } else {
+      const member = await getAwsRequestMember(request);
+      if (!member) return null;
+      selector = "v.election_id=$1::uuid AND e.auth_mode='member_session' AND v.auth_user_id=$2::uuid";
+      args = [body.electionId, member.authUserId];
+    }
   }
   const { rows } = await getAwsPool().query<Credential>(
     `SELECT v.id::text,v.election_id::text,v.has_voted,v.token_expires_at,v.phone

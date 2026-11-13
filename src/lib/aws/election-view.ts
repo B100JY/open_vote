@@ -1,3 +1,4 @@
+import { readAwsEmailSession } from "./email-voter";
 import "server-only";
 import { NextResponse } from "next/server";
 import { getAwsPool } from "./db";
@@ -35,8 +36,9 @@ export async function requireAwsElectionView(request: Request, electionId: strin
 
   const member = await getAwsRequestMember(request);
   if (member && (member.member.role === "admin" || member.authUserId === e.created_by)) return null;
+  if (await readAwsEmailSession(request,electionId)) return null;
 
-  // 이메일 유권자 세션은 아직 이관 중: 이전 Supabase Bearer/미검증 이메일로 열람 허용 금지.
+  // 미검증 이메일·기존 공유 Supabase Bearer로 선거 내용 열람 허용 금지.
   return NextResponse.json({
     message: "문자로 받은 투표 링크를 열거나 투표 코드를 입력해주세요.",
     error: "vote_access_required",

@@ -1,3 +1,8 @@
+import { getAwsBackendMode } from "@/lib/aws/backend-mode";
+import { getAwsPool } from "@/lib/aws/db";
+import { getAwsRequestMember } from "@/lib/aws/request-member";
+import { readAwsEmailSession } from "@/lib/aws/email-voter";
+import { ELECTION_UUID } from "@/lib/aws/election-store";
 import { NextResponse } from "next/server";
 import { jsonError } from "@/lib/api-response";
 import { getRequestUser, getUserEmail } from "@/lib/supabase/auth";
@@ -17,6 +22,37 @@ const registrySelect = "id, election_id, user_id, email, has_voted";
 
 export async function GET(request: Request) {
   try {
+    if(getAwsBackendMode()!=="legacy"){
+      if(getAwsBackendMode()!=="aws")return jsonError("인증 설정을 확인할 수 없습니다.",503);
+      const id=new URL(request.url).searchParams.get("electionId")??"";
+      if(!ELECTION_UUID.test(id))return jsonError("선거 ID가 올바르지 않습니다.",400);
+      const {rows:elections}=await getAwsPool().query<{
+        id:string;name:string;status:string;auth_mode:string;
+      }>("SELECT id::text,name,status,auth_mode FROM app_open_vote.elections WHERE id=$1::uuid",[id]);
+      const election=elections[0];
+      if(!election)return jsonError("선거를 찾을 수 없습니다.",404);
+      if(election.auth_mode==="email_link"){
+        const session=await readAwsEmailSession(request,id);
+        if(!session)return jsonError("이메일 인증이 필요합니다.",401,"unauthorized");
+        return NextResponse.json({election,registered:true,hasVoted:session.hasVoted,
+          voter:{email:session.email}},{headers:{"Cache-Control":"private, no-store"}});
+      }
+      if(election.auth_mode==="member_session"){
+        const member=await getAwsRequestMember(request);
+        if(!member)return jsonError("로그인이 필요합니다.",401,"unauthorized");
+        const {rows:registrations}=await getAwsPool().query<{
+          email:string|null;has_voted:boolean;
+        }>(`SELECT email,has_voted FROM app_open_vote.voter_registry
+          WHERE election_id=$1::uuid AND auth_user_id=$2::uuid LIMIT 1`,
+          [id,member.authUserId]);
+        const record=registrations[0];
+        return NextResponse.json({election,registered:!!record,
+          hasVoted:record?.has_voted??false,
+          ...(record?{voter:{email:record.email}}:{})},
+          {headers:{"Cache-Control":"private, no-store"}});
+      }
+      return jsonError("해당 선거는 개별 투표 링크로 참여해야 합니다.",403,"auth_mode_mismatch");
+    }
     const userInfo = await getRequestUser(request);
     if (!userInfo) {
       return jsonError("로그인이 필요합니다.", 401, "unauthorized");

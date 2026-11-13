@@ -1,4 +1,5 @@
 "use client";
+import { getClientAuthMode, signInMemberWithGoogle, signOutMember } from "@/lib/client-auth";
 
 import Link from "next/link";
 import { useEffect, useState } from "react";
@@ -22,6 +23,7 @@ export function AuthClient({ electionId }: { electionId: string }) {
   const [email, setEmail] = useState("");
   const [status, setStatus] = useState<VoterStatus | null>(null);
   const [sessionToken, setSessionToken] = useState("");
+  const [authMode, setAuthMode] = useState<"legacy"|"aws"|null>(null);
   const [checking, setChecking] = useState(true);
   const [loading, setLoading] = useState(false);
   const [sent, setSent] = useState(false);
@@ -34,59 +36,64 @@ export function AuthClient({ electionId }: { electionId: string }) {
   }, [electionId]);
 
   useEffect(() => {
-    const supabase = getBrowserSupabase();
-    if (!supabase) {
-      setChecking(false);
-      setError("Supabase 공개 환경 변수가 설정되지 않았습니다.");
-      return;
-    }
-
-    async function loadStatus(accessToken: string) {
-      const data = await fetchJson<VoterStatus>(
-        `/api/auth/status?electionId=${electionId}`,
-        {
-          headers: { Authorization: `Bearer ${accessToken}` },
-        },
-      );
-      setStatus(data);
-      if (data.registered) {
-        const detail = await fetchJson<{election:Election}>(`/api/elections/${electionId}`,{headers:{Authorization:`Bearer ${accessToken}`}});
-        setElection(detail.election);
-      }
-      if (data.voter?.email) {
-        setEmail(data.voter.email);
-      }
-    }
-
-    supabase.auth
-      .getSession()
-      .then(async ({ data }) => {
-        const accessToken = data.session?.access_token ?? "";
-        setSessionToken(accessToken);
-        if (accessToken) {
-          await loadStatus(accessToken);
-        }
-      })
-      .catch((caught) => {
-        setError(caught instanceof Error ? caught.message : "로그인 상태를 확인하지 못했습니다.");
-      })
-      .finally(() => setChecking(false));
-
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, session) => {
-      const accessToken = session?.access_token ?? "";
-      setSessionToken(accessToken);
-      if (!accessToken) {
-        setStatus(null);
+    let active=true;
+    let stop: (()=>void)|undefined;
+    async function initialize(){
+      const mode=await getClientAuthMode();
+      if(!active)return;
+      setAuthMode(mode);
+      if(mode==="aws"){
+        try{
+          const data=await fetchJson<VoterStatus>(`/api/auth/status?electionId=${electionId}`);
+          if(!active)return;
+          setStatus(data);
+          setSessionToken("aws-cookie");
+          if(data.voter?.email)setEmail(data.voter.email);
+          if(data.registered){
+            const detail=await fetchJson<{election:Election}>(`/api/elections/${electionId}`);
+            if(active)setElection(detail.election);
+          }
+        }catch{
+          if(active){setStatus(null);setSessionToken("");}
+        }finally{if(active)setChecking(false);}
         return;
       }
-      loadStatus(accessToken).catch((caught) => {
-        setError(caught instanceof Error ? caught.message : "유권자 상태를 확인하지 못했습니다.");
+      const supabase=getBrowserSupabase();
+      if(!supabase)throw Error("Supabase 공개 환경 변수가 설정되지 않았습니다.");
+      async function loadStatus(token:string){
+        const data=await fetchJson<VoterStatus>(
+          `/api/auth/status?electionId=${electionId}`,
+          {headers:{Authorization:`Bearer ${token}`}},
+        );
+        if(!active)return;
+        setStatus(data);
+        if(data.registered){
+          const detail=await fetchJson<{election:Election}>(`/api/elections/${electionId}`,
+            {headers:{Authorization:`Bearer ${token}`}});
+          if(active)setElection(detail.election);
+        }
+        if(data.voter?.email)setEmail(data.voter.email);
+      }
+      try{
+        const {data}=await supabase.auth.getSession();
+        if(!active)return;
+        const token=data.session?.access_token??"";
+        setSessionToken(token);
+        if(token)await loadStatus(token);
+      }finally{if(active)setChecking(false);}
+      const {data:{subscription}}=supabase.auth.onAuthStateChange((_event,session)=>{
+        const token=session?.access_token??"";
+        if(!active)return;
+        setSessionToken(token);
+        if(!token){setStatus(null);return;}
+        void loadStatus(token).catch(e=>{if(active)setError(e instanceof Error?e.message:"로그인 상태를 확인하지 못했습니다.");});
       });
+      stop=()=>subscription.unsubscribe();
+    }
+    void initialize().catch(e=>{
+      if(active){setError(e instanceof Error?e.message:"로그인 상태를 확인하지 못했습니다.");setChecking(false);}
     });
-
-    return () => subscription.unsubscribe();
+    return ()=>{active=false;stop?.();};
   }, [electionId]);
 
   async function submit(event: React.FormEvent) {
@@ -96,6 +103,17 @@ export function AuthClient({ electionId }: { electionId: string }) {
     setSent(false);
 
     try {
+      if(authMode==="aws"){
+        if(election?.auth_mode==="member_session"){
+          await signInMemberWithGoogle(`/vote/${electionId}/auth`);
+          return;
+        }
+        await fetchJson("/api/vote/email/request",{
+          method:"POST",body:JSON.stringify({electionId,email:email.trim().toLowerCase()}),
+        });
+        setSent(true);
+        return;
+      }
       const supabase = getBrowserSupabase();
       if (!supabase) {
         throw new Error("Supabase 공개 환경 변수가 설정되지 않았습니다.");
@@ -126,13 +144,19 @@ export function AuthClient({ electionId }: { electionId: string }) {
   }
 
   async function signOut() {
-    const supabase = getBrowserSupabase();
-    // scope: "local" 필수. 기본값 "global" 은 공유 auth.users 를 쓰는
-    // 노조링크·Cowork 세션까지 전 기기에서 끊는다. 여기는 "다른 이메일로 로그인"
-    // (계정 전환)이므로 이 기기만 해제한다. 자세한 배경은 AGENTS.md 참조.
-    await supabase?.auth.signOut({ scope: "local" });
-    setSessionToken("");
-    setStatus(null);
+    if(authMode==="aws"){
+      try{
+        if(election?.auth_mode==="email_link"){
+          await fetchJson("/api/vote/email/logout",{
+            method:"POST",body:JSON.stringify({electionId}),
+          });
+        }else await signOutMember();
+      }catch(e){setError(e instanceof Error?e.message:"로그아웃에 실패했습니다.");return;}
+    }else{
+      const supabase=getBrowserSupabase();
+      await supabase?.auth.signOut({scope:"local"});
+    }
+    setSessionToken("");setStatus(null);
   }
 
   return (
@@ -206,18 +230,18 @@ export function AuthClient({ electionId }: { electionId: string }) {
           </div>
         ) : (
           <form className="grid gap-4" onSubmit={submit}>
-            <Field
+            {authMode==="aws" && election?.auth_mode==="member_session" ? null : <Field
               label="이메일"
               value={email}
               onChange={(event) => setEmail(event.target.value)}
               type="email"
               placeholder="voter@example.com"
               autoComplete="email"
-            />
+            />}
 
             {sent ? (
               <Alert tone="success">
-                입력한 이메일로 일회용 로그인 링크를 보냈습니다.
+                등록된 이메일이라면 일회용 인증 링크가 발송됩니다.
               </Alert>
             ) : null}
 
@@ -225,15 +249,17 @@ export function AuthClient({ electionId }: { electionId: string }) {
 
             <Button type="submit" disabled={loading}>
               <Mail size={18} aria-hidden="true" />
-              {loading ? "발송 중" : "매직 링크 받기"}
+              {loading ? "처리 중" : authMode==="aws" && election?.auth_mode==="member_session"
+                ? "Google 계정으로 확인" : "매직 링크 받기"}
             </Button>
           </form>
         )}
       </Panel>
 
       <Alert tone="info">
-        로그인 링크는 Supabase Auth가 이메일로 직접 발송하며, 관리자는 링크나
-        비밀번호를 볼 수 없습니다.
+        {authMode==="aws"
+          ? "이메일 링크는 모아이투표 전용 인증이며, 관리자는 인증 링크나 비밀번호를 볼 수 없습니다."
+          : "로그인 링크는 Supabase Auth가 이메일로 직접 발송하며, 관리자는 링크나 비밀번호를 볼 수 없습니다."}
       </Alert>
     </div>
   );

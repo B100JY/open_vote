@@ -1,3 +1,4 @@
+import { readAwsEmailSession } from "@/lib/aws/email-voter";
 import { NextResponse } from "next/server";
 import { jsonError } from "@/lib/api-response";
 import { canManageElection, getRequestMember } from "@/lib/supabase/auth";
@@ -41,14 +42,15 @@ export async function GET(
           return jsonError("선거 정보를 찾을 수 없습니다.", 404);
         }
       }
-      if (!awsCanViewContent(request, policy, actor)) {
+      const emailSession = e.auth_mode === "email_link" ? await readAwsEmailSession(request,id) : null;
+      if (!awsCanViewContent(request, policy, actor) && !emailSession) {
         return NextResponse.json({ restricted: true, election: {
           id, name: e.name, content_restricted: true,
           auth_mode: ["sms_token","email_link","member_session"].includes(String(e.auth_mode))
             ? e.auth_mode : null,
         } }, { headers: { "Cache-Control": "private, no-store" } });
       }
-      const privateAccess = awsCanViewPrivate(request, policy, actor);
+      const privateAccess = Boolean(emailSession) || awsCanViewPrivate(request, policy, actor);
       const election = normalizeElection(privateAccess || e.description_public === true
         ? e : { ...e, description: null });
       const response = NextResponse.json({

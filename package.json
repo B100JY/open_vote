@@ -20,6 +20,7 @@
     "aws:generate": "drizzle-kit generate --config drizzle.aws.config.ts"
   },
   "dependencies": {
+    "@aws-sdk/client-sesv2": "3.1168.0",
     "@better-auth/drizzle-adapter": "1.7.18",
     "@supabase/supabase-js": "^2.105.4",
     "better-auth": "1.7.18",
