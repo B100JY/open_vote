@@ -157,10 +157,12 @@ export function sendNotifierBatch(
     recipients,
     dryRun = false,
     idempotencyKey,
+    timeoutMs = 60_000,
   }: {
     recipients: NotifierRecipient[];
     dryRun?: boolean;
     idempotencyKey?: string;
+    timeoutMs?: number;
   },
 ): Promise<NotifierBatchResponse> {
   return notifierRequest<NotifierBatchResponse>(
@@ -172,6 +174,6 @@ export function sendNotifierBatch(
       dry_run: dryRun,
       recipients,
     },
-    { idempotencyKey, timeoutMs: 60_000 },
+    { idempotencyKey, timeoutMs },
   );
 }

@@ -15,7 +15,7 @@ import { formatDate, statusLabel, statusTone } from "@/lib/utils";
 type ElectionResponse = { election: Election; restricted?: boolean; can_verify?: boolean; cast_count: number; voter_count: number };
 
 /** 홈에서 찾거나 누른 투표 하나의 안내 화면. 투표·진행 상황·결과·검증으로 가는 길을 한곳에 모은다. */
-export function ElectionHub({ electionId }: { electionId: string }) {
+export function ElectionHub({ electionId, smsEntry = false }: { electionId: string; smsEntry?: boolean }) {
   const [data, setData] = useState<ElectionResponse | null>(null);
   const [error, setError] = useState("");
 
@@ -49,6 +49,9 @@ export function ElectionHub({ electionId }: { electionId: string }) {
   }
 
   const { election } = data;
+  if (smsEntry && election.auth_mode !== "sms_token") {
+    return <Panel className="mx-auto max-w-xl p-6 text-sm text-slate-600">이 선거의 문자 투표 화면을 열 수 없습니다. 조합 담당자에게 연결 주소를 확인해 주세요.</Panel>;
+  }
   if (data.restricted) {
     const emailAccess = election.auth_mode === "email_link" || election.auth_mode === "member_session";
     return (
@@ -69,7 +72,7 @@ export function ElectionHub({ electionId }: { electionId: string }) {
               <p className="text-sm leading-6 text-slate-600">
                 문자로 받은 개인 투표 링크를 열거나 아래에 투표 코드를 입력해주세요.
               </p>
-              <CodeEntry compact />
+              <CodeEntry compact electionId={election.id} />
             </>
           )}
         </Panel>
@@ -133,7 +136,7 @@ export function ElectionHub({ electionId }: { electionId: string }) {
                   <Vote className="mb-2 text-blue-600" size={22} aria-hidden="true" />
                   문자의 링크를 누르거나, 문자에 있는 <strong>투표 코드</strong>를 여기에 입력하세요.
                 </p>
-                <CodeEntry compact />
+                <CodeEntry compact electionId={election.id} />
                 <ResendForm electionId={election.id} />
               </Panel>
             ) : (

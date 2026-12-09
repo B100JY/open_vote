@@ -16,7 +16,8 @@ export NEXT_TELEMETRY_DISABLED=1
 npm ci --no-audit --no-fund
 npm run build
 node scripts/aws-package-migration.mjs "$BUILD/aws-migrate"
+node scripts/aws-package-worker.mjs "$BUILD/aws-worker"
 bash "$INFRA_PACK" --out "$OUT" --release "$REV" \
   --web "$BUILD/.next/standalone" --web-static "$BUILD/.next/static" \
-  --web-public "$BUILD/public" --migrate "$BUILD/aws-migrate"
+  --web-public "$BUILD/public" --migrate "$BUILD/aws-migrate" --worker "$BUILD/aws-worker"
 echo "PASS Linux release built from $REV"

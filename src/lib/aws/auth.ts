@@ -19,7 +19,7 @@ function createAwsAuth() {
   const clientSecret = process.env.GOOGLE_OAUTH_CLIENT_SECRET;
   const baseURL = process.env.BETTER_AUTH_URL;
   const secret = process.env.BETTER_AUTH_SECRET;
-  if (!baseURL || !secret || !clientId || !clientSecret) {
+  if (!baseURL || !secret) {
     throw new Error("AWS_AUTH_NOT_CONFIGURED");
   }
   return betterAuth({
@@ -35,9 +35,10 @@ function createAwsAuth() {
       database: { generateId: "uuid" },
     },
     emailAndPassword: { enabled: false },
-    socialProviders: {
+    // OAuth 설정이 없어도 투표 열람 경로의 세션 확인은 동작해야 한다.
+    socialProviders: clientId && clientSecret ? {
       google: { clientId, clientSecret, disableSignUp: true },
-    },
+    } : {},
     databaseHooks: {
       // 이관된 UUID 및 Google sub가 없는 계정은 이메일 일치만으로 연결하지 않는다.
       user: { create: { before: async () => false } },

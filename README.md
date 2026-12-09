@@ -60,6 +60,10 @@ curl -X POST https://<배포주소>/api/v1/elections \
 curl https://<배포주소>/api/v1/elections/<id> -H "X-Api-Key: ovk_..."
 ```
 
+### 노조링크 참여 화면 연결
+
+노조링크에서 여는 주소는 `https://vote.bluerdot.net/elections/<선거 ID>?entry=sms`입니다. 이 진입 방식은 문자 투표 선거에 사용합니다. 선거 안내 화면에서 입력한 코드는 해당 선거에서 발급된 경우에만 기표 화면을 엽니다. 브라우저 주소에는 선거 ID만 넣고, 투표 코드와 개인별 링크는 기존 문자 경로에서 다룹니다.
+
 ## 기술 스택
 
 - Next.js 16 App Router

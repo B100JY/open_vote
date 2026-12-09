@@ -99,6 +99,22 @@ export async function processOneSmsJob(pool, deliver) {
   return { id:job.id, kind:job.kind, state, providerCalled };
 }
 
+export function createSmsDelivery() {
+  const cfg = getNotifierConfig();
+  if (!cfg) throw new Error("SMS_WORKER_CONFIG_MISSING");
+  return async (job) => {
+    const result = await sendNotifierBatch({...cfg, template: job.template}, {
+      recipients: [{phone: job.phone, variables: job.variables}],
+      idempotencyKey: job.providerKey,
+      timeoutMs: 15_000,
+    });
+    if (result.sent === 1 && result.results?.[0]?.status === "sent") return "sent";
+    if (["failed", "error", "skipped"].includes(result.results?.[0]?.status))
+      return "failed";
+    return "unknown";
+  };
+}
+
 async function main() {
   if (process.env.VOTE_AWS_SMS_SEND_ENABLED !== "true" ||
       process.argv[2] !== "--execute" ||
@@ -106,22 +122,13 @@ async function main() {
       process.env.VOTE_AWS_DATA_PREVIEW !== "true") {
     throw new Error("SMS_WORKER_NOT_ENABLED");
   }
-  const cfg = getNotifierConfig();
-  if (!cfg || !process.env.DATABASE_URL) throw new Error("SMS_WORKER_CONFIG_MISSING");
+  if (!process.env.DATABASE_URL) throw new Error("SMS_WORKER_CONFIG_MISSING");
+  const deliver = createSmsDelivery();
   const pool = new pg.Pool({ connectionString:process.env.DATABASE_URL,
     ssl:process.env.VOTE_DB_SSL_VERIFY==="false" ? false : {rejectUnauthorized:true} });
   try {
     while (true) {
-      const done = await processOneSmsJob(pool, async (job)=>{
-        const result = await sendNotifierBatch({...cfg,template:job.template},{
-          recipients:[{phone:job.phone,variables:job.variables}],
-          idempotencyKey:job.providerKey,
-        });
-        if (result.sent===1 && result.results?.[0]?.status==="sent") return "sent";
-        if (result.results?.[0] && ["failed","error","skipped"].includes(result.results[0].status))
-          return "failed";
-        return "unknown";
-      });
+      const done = await processOneSmsJob(pool, deliver);
       if (!done) break;
       // 송신 대상·번호·OTP·링크는 로그에 출력하지 않는다.
       process.stdout.write(JSON.stringify(done)+"\n");
@@ -129,6 +136,6 @@ async function main() {
   } finally { await pool.end(); }
 }
 
-if (process.argv[1] && import.meta.url.endsWith(process.argv[1].replaceAll("\\","/"))) {
+if (process.argv[1] && import.meta.url?.endsWith(process.argv[1].replaceAll("\\","/"))) {
   main().catch(e=>{process.stderr.write((e?.message??"SMS_WORKER_FAILED")+"\n");process.exitCode=1;});
 }

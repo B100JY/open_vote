@@ -15,10 +15,12 @@ export function CodeEntry({
   onCode,
   title = "문자로 받은 투표 코드로 투표하기",
   compact = false,
+  electionId,
 }: {
   onCode?: (code: string) => void;
   title?: string;
   compact?: boolean;
+  electionId?: string;
 }) {
   const router = useRouter();
   const [value, setValue] = useState("");
@@ -37,7 +39,7 @@ export function CodeEntry({
       return;
     }
     setPendingCode(code);
-    router.push("/c");
+    router.push(electionId ? `/c?election=${encodeURIComponent(electionId)}` : "/c");
   }
 
   return (

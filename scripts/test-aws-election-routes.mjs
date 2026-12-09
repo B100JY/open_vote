@@ -254,9 +254,16 @@ try {
   assert.equal(vote.body.error,"vote_unavailable");
   const statusByCode=await request("/api/vote/code/status",{method:"POST",
     headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({code:"ABC-234"})});
+    body:JSON.stringify({code:"ABC-234",electionId:eid})});
   assert.equal(statusByCode.status,200,JSON.stringify(statusByCode.body));
+  assert.equal(statusByCode.body.election.id,eid);
   assert.equal(statusByCode.body.hasVoted,false);
+  const otherElectionCode=await request("/api/vote/code/status",{method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({code:"ABC-234",electionId:uuidOther})});
+  assert.equal(otherElectionCode.status,404);
+  assert.equal(otherElectionCode.body.error,"invalid_code");
+  assert.equal(otherElectionCode.setCookie,null);
   vote=await request("/api/vote/code",{method:"POST",
     headers:{"Content-Type":"application/json"},
     body:JSON.stringify({code:"ABC-234",selection:{choices:["b"]},receiptHash:receiptB})});
@@ -269,7 +276,7 @@ try {
   assert.equal(sql(`SELECT count(*) FROM app_open_vote.voter_registry WHERE election_id='${eid}' AND has_voted`),"2");
   const pendingAfterVotes=await request(`/api/elections/${eid}/results`,{headers:hdr(creatorCookie)});
   assert.equal(pendingAfterVotes.body.results,null,"interim counts leaked after voting");
-  for(let i=0;i<5;i++){
+  for(let i=0;i<4;i++){
     const bad=await request("/api/vote/code/status",{method:"POST",
       headers:{"Content-Type":"application/json"},
       body:JSON.stringify({code:"BBBBBB"})});

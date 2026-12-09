@@ -66,32 +66,43 @@ export async function processOneEmailJob(pool, deliver) {
   return {id:job.id,state};
 }
 
+export function createEmailDelivery() {
+  const region = process.env.AWS_REGION;
+  const from = process.env.VOTE_AWS_SES_FROM_EMAIL;
+  if (!region || !from) throw new Error("EMAIL_WORKER_CONFIG_MISSING");
+  // SES 송신 결과가 불명확하면 SDK도 같은 메일을 자동 재전송하지 않는다.
+  const client = new SESv2Client({region, maxAttempts: 1});
+  return {
+    async deliver({to, subject, text}) {
+      const sent = await client.send(new SendEmailCommand({
+        FromEmailAddress: from,
+        Destination: {ToAddresses: [to]},
+        Content: {Simple: {Subject: {Data: subject, Charset: "UTF-8"},
+          Body: {Text: {Data: text, Charset: "UTF-8"}}}},
+      }), {abortSignal: AbortSignal.timeout(15_000)});
+      return {accepted: !!sent.MessageId, messageId: sent.MessageId};
+    },
+    close: () => client.destroy(),
+  };
+}
+
 async function main(){
   if(process.argv[2]!=="--execute" ||
       process.env.VOTE_AWS_EMAIL_SEND_ENABLED!=="true" ||
       process.env.VOTE_AWS_AUTH_PREVIEW!=="true" ||
       process.env.VOTE_AWS_DATA_PREVIEW!=="true")throw Error("EMAIL_WORKER_NOT_ENABLED");
-  if(!process.env.DATABASE_URL || !process.env.AWS_REGION ||
-      !process.env.VOTE_AWS_SES_FROM_EMAIL)throw Error("EMAIL_WORKER_CONFIG_MISSING");
+  if(!process.env.DATABASE_URL)throw Error("EMAIL_WORKER_CONFIG_MISSING");
+  const email = createEmailDelivery();
   const pool=new pg.Pool({connectionString:process.env.DATABASE_URL,
     ssl:process.env.VOTE_DB_SSL_VERIFY==="false"?false:{rejectUnauthorized:true}});
-  const client=new SESv2Client({region:process.env.AWS_REGION});
   try{
     while(true){
-      const outcome=await processOneEmailJob(pool,async ({to,subject,text})=>{
-        const sent=await client.send(new SendEmailCommand({
-          FromEmailAddress:process.env.VOTE_AWS_SES_FROM_EMAIL,
-          Destination:{ToAddresses:[to]},
-          Content:{Simple:{Subject:{Data:subject,Charset:"UTF-8"},
-            Body:{Text:{Data:text,Charset:"UTF-8"}}}},
-        }));
-        return {accepted:!!sent.MessageId,messageId:sent.MessageId};
-      });
+      const outcome=await processOneEmailJob(pool,email.deliver);
       if(!outcome)break;
       process.stdout.write(JSON.stringify(outcome)+"\n");
     }
-  }finally{client.destroy();await pool.end();}
+  }finally{email.close();await pool.end();}
 }
-if(process.argv[1] && import.meta.url.endsWith(process.argv[1].replaceAll("\\","/"))){
+if(process.argv[1] && import.meta.url?.endsWith(process.argv[1].replaceAll("\\","/"))){
   main().catch(e=>{process.stderr.write((e?.message??"EMAIL_WORKER_FAILED")+"\n");process.exitCode=1;});
 }

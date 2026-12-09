@@ -8,16 +8,16 @@ import { fetchJson } from "@/lib/client-fetch";
 import { takePendingCode } from "@/lib/pending-code";
 
 /** 투표 코드 입력 → 기표. 코드는 이 화면의 메모리에만 있다. */
-export function CodeBallotClient() {
+export function CodeBallotClient({ electionId }: { electionId?: string }) {
   const [code, setCode] = useState<string | null>(() => takePendingCode());
 
   const load = useCallback(
     () =>
       fetchJson<SmsVoteStatus>("/api/vote/code/status", {
         method: "POST",
-        body: JSON.stringify({ code }),
+        body: JSON.stringify({ code, electionId }),
       }),
-    [code],
+    [code, electionId],
   );
 
   if (!code) {
